@@ -1,0 +1,21 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Updates wait 14 days after their release, then arrive on Monday mornings, minor and patch updates grouped into one pull request. Actions are pinned by commit SHA and images by digest.",
+    "Security fixes come from Dependabot security updates, so Renovate doesn't open its own."
+  ],
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "docker:pinDigests",
+    "group:allNonMajor"
+  ],
+  "timezone": "Europe/Paris",
+  "schedule": ["* 0-6 * * 1"],
+  "minimumReleaseAge": "14 days",
+  "labels": ["dependencies"],
+  "postUpdateOptions": ["gomodTidy"],
+  "vulnerabilityAlerts": {
+    "enabled": false
+  }
+}
