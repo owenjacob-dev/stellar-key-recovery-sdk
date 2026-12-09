@@ -61,10 +61,18 @@ await setup.register({
 const { submitted, analysis } = await setup.addServerSigner();
 ```
 
-By default, `addServerSigner` gives the server's key a weight equal to the account's high threshold. That means this one server can recover the account on its own, which is SKR's "one recovery server" setup. Pass `weight`, `masterWeight` and `thresholds` for other policies, such as two recovery servers whose keys reach the threshold only together, as SEP-30 recommends. Before building anything, the SDK refuses a configuration where:
+By default, `addServerSigner` gives the server's key a weight equal to the account's high threshold. That means this one server can recover the account on its own, so it is trusted with the account: the service's "one recovery server" setup. Pass `weight`, `masterWeight` and `thresholds` for other policies, such as two recovery servers whose keys reach the threshold only together, as SEP-30 recommends. Before building anything, the SDK refuses a configuration where:
 
 - the account's own keys would no longer reach its high threshold (`owner_locked_out`). They need to, so the owner can still log in and change the registration.
 - the recovery keys could never reach it (`recovery_impossible`).
+
+### Turn recovery off
+
+```ts
+const { deleted, submitted } = await setup.unregister();
+```
+
+`unregister` removes the server's key from the account's signers, then deletes the registration and the key. The key goes first, so the server can no longer sign for the account even if the deletion fails. Call it again to finish. `skr.accounts.delete` on its own leaves the key as a signer of the account, unusable but still counting against the account's reserve. `skr.stellar.buildRemoveSignersTransaction` builds the removal.
 
 ### Recover an account
 
@@ -209,7 +217,7 @@ The flows are built on namespaces you can use directly:
 - `skr.auth`: `loginWithSep10`, `loginWithSep45`, `requestCode`, `verifyCode`, `getSession`, `logout`
 - `skr.codes`: `quote`, `buy`
 - `skr.accounts` (SEP-30): `register`, `update`, `get`, `delete`, `list`, `sign`
-- `skr.stellar`: `loadAccount`, `submitTransaction`, `buildAddSignersTransaction`, `buildRecoveryTransaction`, `attachServerSignature`, `signedWeight`
+- `skr.stellar`: `loadAccount`, `submitTransaction`, `buildAddSignersTransaction`, `buildRemoveSignersTransaction`, `buildRecoveryTransaction`, `attachServerSignature`, `signedWeight`
 - `skr.serverConfig()`: the server's signing key and endpoints from its `stellar.toml`
 
 ## Platforms
@@ -227,7 +235,7 @@ The SDK verifies before it signs or sends:
 - Every SEP-45 entry must authorize only `web_auth_verify` on the server's web auth contract, with no sub-invocations and identical arguments. The server entry must carry a valid signature from the server key. Only your entries are signed, each until the expiration the server issued.
 - A server signature must verify against the transaction hash for the configured network before it is attached.
 - x402 payments must go to the server's signing key, on the right network, in XLM or USDC, within your price limit.
-- Adding signers is analysed, and refused if it would lock the owner out.
+- Adding or removing signers is analysed first, and refused if it would lock the owner out.
 
 Your wallet is still responsible for generating and storing keys, protecting session tokens, and choosing a recovery policy that fits your users. See [SECURITY.md](SECURITY.md) to report a vulnerability.
 

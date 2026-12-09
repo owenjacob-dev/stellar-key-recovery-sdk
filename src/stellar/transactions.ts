@@ -70,6 +70,23 @@ export interface AddSignersOptions extends TransactionOptions {
   readonly allowUnsafe?: boolean;
 }
 
+export interface RemoveSignersOptions extends TransactionOptions {
+  /** The account, as `loadAccount` returns it. */
+  readonly account: AccountState;
+  /** The signers to remove, such as the signing key of a deleted registration. */
+  readonly keys: readonly string[];
+  /**
+   * Keys of other recovery servers that stay among the account's signers.
+   * List them: any signer not listed counts as one of the account's own keys.
+   */
+  readonly otherRecoverySigners?: readonly string[];
+  /**
+   * Build the transaction even when the analysis finds that the account's
+   * own keys would no longer reach its high threshold. Default: `false`.
+   */
+  readonly allowUnsafe?: boolean;
+}
+
 export interface RecoveryTransactionOptions extends TransactionOptions {
   /** The account, as `loadAccount` returns it. */
   readonly account: AccountState;
@@ -174,6 +191,66 @@ export function buildAddSignersTransaction(
         }),
       }),
     );
+  }
+  return { transaction: builder.build(), analysis };
+}
+
+/**
+ * Builds a transaction that removes signers from an account, such as a
+ * recovery server's key once its registration is deleted, and analyses what
+ * the remaining signers can do. Signers that reach the account's high
+ * threshold must sign it.
+ *
+ * @throws {ValidationError} `invalid_signers` for a key that is not a signer
+ *   of the account, or is the account's own; `owner_locked_out` if the
+ *   account's own keys would no longer reach its high threshold (unless
+ *   `allowUnsafe`)
+ */
+export function buildRemoveSignersTransaction(
+  options: RemoveSignersOptions,
+  networkPassphrase: string,
+): { transaction: Transaction; analysis: SignerAnalysis } {
+  const { account } = options;
+  if (!Array.isArray(options.keys) || options.keys.length === 0) {
+    throw new ValidationError('keys must list at least one signer to remove', {
+      code: 'invalid_signers',
+      field: 'keys',
+    });
+  }
+  const weights = new Map(account.signers.map((signer) => [signer.key, signer.weight]));
+  if (!weights.has(account.address)) weights.set(account.address, 0);
+  const removed = new Set<string>();
+  for (const [i, key] of options.keys.entries()) {
+    assertAccountAddress(key, `keys[${i}]`);
+    if (key === account.address) {
+      throw new ValidationError(
+        "The account's own key is not removed as a signer: set its master weight to 0 instead",
+        { code: 'invalid_signers', field: `keys[${i}]` },
+      );
+    }
+    if (!weights.get(key)) {
+      throw new ValidationError(`${key} is not a signer of the account`, {
+        code: 'invalid_signers',
+        field: `keys[${i}]`,
+      });
+    }
+    removed.add(key);
+  }
+  for (const key of removed) weights.delete(key);
+  const analysis = analyseSigners(
+    weights,
+    new Set(options.otherRecoverySigners ?? []),
+    account.thresholds,
+  );
+  if (!options.allowUnsafe && !analysis.ownerCanReachHigh) {
+    throw new ValidationError(
+      `The account's own keys would weigh ${analysis.ownerWeight}, below its high threshold of ${account.thresholds.high}: it could no longer log in with SEP-10 or change its signers`,
+      { code: 'owner_locked_out', field: 'keys' },
+    );
+  }
+  const builder = newBuilder(account, options, networkPassphrase);
+  for (const key of removed) {
+    builder.addOperation(Operation.setOptions({ signer: { ed25519PublicKey: key, weight: 0 } }));
   }
   return { transaction: builder.build(), analysis };
 }

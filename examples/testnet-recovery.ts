@@ -55,5 +55,9 @@ console.log(`Recovery ${result.status} in ledger ${result.ledger}: ${result.hash
 await device.auth.loginWithSep10({ account: owner.publicKey(), signer: newKey });
 console.log(`The new key ${newKey.publicKey()} controls the account.`);
 
-await device.accounts.delete({ address: owner.publicKey() });
-console.log('Deleted the registration.');
+const { submitted: removed } = await device
+  .setup({ account: owner.publicKey(), signer: newKey })
+  .unregister();
+console.log(
+  `Turned recovery off: removed the server's key (${removed?.hash}) and deleted the registration.`,
+);

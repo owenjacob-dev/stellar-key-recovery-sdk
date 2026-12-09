@@ -6,7 +6,7 @@
 // They create fresh accounts with friendbot, so they need no secrets, and
 // they delete the registrations they make.
 
-import { Account, Keypair, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
+import { Keypair } from '@stellar/stellar-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { keypairSigner, StellarKeyRecovery } from '../../src/index.js';
 
@@ -134,25 +134,17 @@ describe.skipIf(!enabled)('testnet', () => {
     expect(purchase.payment.transaction).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it('leaves the account usable: the new key can remove the server signer', async () => {
-    const account = await skr.stellar.loadAccount(owner.publicKey());
-    const serverKeys = account.signers.filter(
-      (s) => s.key !== newKey.publicKey() && s.key !== owner.publicKey(),
-    );
-    const builder = new TransactionBuilder(new Account(owner.publicKey(), account.sequence), {
-      fee: '10000',
-      networkPassphrase: skr.config.networkPassphrase,
-    }).setTimeout(120);
-    for (const signer of serverKeys) {
-      builder.addOperation(
-        Operation.setOptions({ signer: { ed25519PublicKey: signer.key, weight: 0 } }),
-      );
-    }
-    const transaction = builder.build();
-    transaction.sign(newKey);
-    await expect(skr.stellar.submitTransaction(transaction)).resolves.toMatchObject({
-      hash: expect.any(String),
-    });
+  it('turns recovery off with the new key: removes the server key, then deletes the registration', async () => {
+    const device = new StellarKeyRecovery({ network: 'testnet' });
+    const { deleted, submitted } = await device
+      .setup({ account: owner.publicKey(), signer: newKey })
+      .unregister();
+    registered = false;
+    expect(deleted.address).toBe(owner.publicKey());
+    expect(submitted?.hash).toMatch(/^[0-9a-f]{64}$/);
+
+    const account = await device.stellar.loadAccount(owner.publicKey());
+    expect(account.signers.map((signer) => signer.key)).not.toContain(deleted.signers[0]?.key);
     expect(events.some((event) => event.includes('/v1/accounts'))).toBe(true);
   });
 });

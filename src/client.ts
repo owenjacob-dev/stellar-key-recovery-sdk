@@ -49,7 +49,9 @@ import {
   attachServerSignature,
   buildAddSignersTransaction,
   buildRecoveryTransaction,
+  buildRemoveSignersTransaction,
   type RecoveryTransactionOptions,
+  type RemoveSignersOptions,
   type SignerAnalysis,
   signedWeight,
 } from './stellar/transactions.js';
@@ -115,6 +117,11 @@ export interface StellarApi {
   };
   /** Builds a transaction that adds a new key to an account, and removes signers. */
   buildRecoveryTransaction(options: RecoveryTransactionOptions): Transaction;
+  /** Builds a transaction that removes signers, such as a deleted registration's key, and analyses the result. */
+  buildRemoveSignersTransaction(options: RemoveSignersOptions): {
+    transaction: Transaction;
+    analysis: SignerAnalysis;
+  };
   /** Adds a server's signature to a transaction, after checking it. */
   attachServerSignature(
     transaction: Transaction,
@@ -186,6 +193,8 @@ export class StellarKeyRecovery {
         buildAddSignersTransaction(options, passphrase),
       buildRecoveryTransaction: (options: RecoveryTransactionOptions) =>
         buildRecoveryTransaction(options, passphrase),
+      buildRemoveSignersTransaction: (options: RemoveSignersOptions) =>
+        buildRemoveSignersTransaction(options, passphrase),
       attachServerSignature,
       signedWeight,
     });

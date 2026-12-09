@@ -216,3 +216,53 @@ describe('setting up and recovering an account', () => {
     );
   });
 });
+
+describe('turning recovery off', () => {
+  it("removes the server's key from the account, then deletes the registration", async () => {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    const friend = Keypair.random().publicKey();
+    server.createAccount(owner.publicKey());
+    const setup = skr.setup({ account: owner.publicKey(), signer: owner });
+    const registration = await setup.register({
+      identities: [{ role: 'friend', authMethods: [{ type: 'stellar_address', value: friend }] }],
+    });
+    const signingKey = registration.signers[0]?.key as string;
+    await setup.addServerSigner();
+    expect(server.ledger.get(owner.publicKey())?.signers.get(signingKey)).toBe(1);
+
+    const { deleted, submitted } = await setup.unregister();
+    expect(deleted.address).toBe(owner.publicKey());
+    expect(submitted?.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(server.ledger.get(owner.publicKey())?.signers.has(signingKey)).toBe(false);
+    expect(server.registrations.has(owner.publicKey())).toBe(false);
+    // The key went before the registration.
+    const order = server.requests
+      .filter((r) => r.method !== 'GET')
+      .map((r) => `${r.method} ${new URL(r.url).pathname}`);
+    expect(order.indexOf(`DELETE /v1/accounts/${owner.publicKey()}`)).toBeGreaterThan(
+      order.lastIndexOf('POST /transactions'),
+    );
+
+    await expect(setup.unregister()).rejects.toMatchObject({ name: 'ApiError', code: 'not_found' });
+  });
+
+  it("only deletes the registration when the server's key is not a signer, or the account is not on the network", async () => {
+    const { server, skr } = createTestClient();
+    for (const onNetwork of [true, false]) {
+      const owner = Keypair.random();
+      if (onNetwork) server.createAccount(owner.publicKey());
+      const setup = skr.setup({ account: owner.publicKey(), signer: owner });
+      await setup.register({
+        identities: [
+          { authMethods: [{ type: 'stellar_address', value: Keypair.random().publicKey() }] },
+        ],
+      });
+      const transactions = server.requestsTo('POST', '/transactions').length;
+      const { submitted } = await setup.unregister();
+      expect(submitted).toBeUndefined();
+      expect(server.requestsTo('POST', '/transactions')).toHaveLength(transactions);
+      expect(server.registrations.has(owner.publicKey())).toBe(false);
+    }
+  });
+});

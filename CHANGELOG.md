@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The project follows [Se
 The first release.
 
 - `StellarKeyRecovery` client for the testnet and pubnet deployments, chosen with `network`.
-- Setting up recovery (`setup()`): buying codes, verifying phone numbers and emails, registering identities, and adding the server's key as a signer. A signer analysis refuses changes that would lock the owner out.
+- Setting up recovery (`setup()`): buying codes, verifying phone numbers and emails, registering identities, and adding the server's key as a signer. A signer analysis refuses changes that would lock the owner out. `unregister()` turns recovery off, removing the server's key before deleting the registration.
 - Recovering accounts (`recovery()`): proving identities, finding recoverable accounts, collecting and checking the server's signatures, and submitting.
 - SEP-10 and SEP-45 logins, with client-side challenge verification and optional client domain signing.
 - Phone and email one-time codes, with input normalisation.

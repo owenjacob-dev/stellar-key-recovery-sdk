@@ -7,7 +7,7 @@ import {
 } from '../auth/codes.js';
 import { loginWithSep10 } from '../auth/sep10.js';
 import type { Context } from '../config.js';
-import { ValidationError } from '../errors.js';
+import { HorizonError, ValidationError } from '../errors.js';
 import {
   type BuyCodesOptions,
   buyCodes,
@@ -17,6 +17,7 @@ import {
   quoteCodes,
 } from '../payments/codes.js';
 import {
+  deleteAccount,
   getAccount,
   type Identity,
   type RegisteredAccount,
@@ -28,6 +29,7 @@ import { type PaymentSigner, signTransactionWithAll, type TransactionSigner } fr
 import { loadAccount, type SubmittedTransaction, submitTransaction } from '../stellar/horizon.js';
 import {
   buildAddSignersTransaction,
+  buildRemoveSignersTransaction,
   type SignerAnalysis,
   type Thresholds,
   type TransactionOptions,
@@ -67,6 +69,17 @@ export interface AddServerSignerOptions extends TransactionOptions {
   readonly allowUnsafe?: boolean;
   /** The registration, if you have it; otherwise it is fetched. */
   readonly registration?: RegisteredAccount;
+  readonly signal?: AbortSignal;
+}
+
+export interface UnregisterOptions extends TransactionOptions {
+  /**
+   * Keys of other recovery servers that stay among the account's signers.
+   * List them: any signer not listed counts as one of the account's own keys.
+   */
+  readonly otherRecoverySigners?: readonly string[];
+  /** Remove the server's key even if the account's own keys would no longer reach its high threshold. */
+  readonly allowUnsafe?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -207,6 +220,60 @@ export class RecoverySetup {
     );
     const submitted = await submitTransaction(this.ctx, signed, options.signal);
     return { submitted, analysis, signingKey };
+  }
+
+  /**
+   * Turns recovery off for the account. It removes the server's key from the
+   * account's signers, with a transaction that `signer` signs, then deletes
+   * the registration and the key. The key goes first, so that the server can
+   * no longer sign for the account even if the deletion fails: call it again
+   * to finish. If the key is not a signer, or the account is not on the
+   * network, only the registration is deleted.
+   */
+  async unregister(options: UnregisterOptions = {}): Promise<{
+    deleted: RegisteredAccount;
+    submitted: SubmittedTransaction | undefined;
+  }> {
+    const registration = await this.registration(signalOf(options));
+    const account = await loadAccount(this.ctx, this.account, options.signal).catch(
+      (error: unknown) => {
+        if (error instanceof HorizonError && error.code === 'account_not_found') return undefined;
+        throw error;
+      },
+    );
+    const keys = registration.signers
+      .map((signer) => signer.key)
+      .filter((key) => account?.signers.some((s) => s.key === key && s.weight > 0));
+    let submitted: SubmittedTransaction | undefined;
+    if (account !== undefined && keys.length > 0) {
+      const { transaction } = buildRemoveSignersTransaction(
+        {
+          account,
+          keys,
+          ...(options.otherRecoverySigners !== undefined && {
+            otherRecoverySigners: options.otherRecoverySigners,
+          }),
+          ...(options.allowUnsafe !== undefined && { allowUnsafe: options.allowUnsafe }),
+          ...(options.fee !== undefined && { fee: options.fee }),
+          ...(options.timeoutSeconds !== undefined && { timeoutSeconds: options.timeoutSeconds }),
+        },
+        this.ctx.config.networkPassphrase,
+      );
+      const signed = await signTransactionWithAll(
+        transaction,
+        this.signer,
+        this.ctx.config.networkPassphrase,
+        this.account,
+      );
+      submitted = await submitTransaction(this.ctx, signed, options.signal);
+    }
+    const session = await this.login(signalOf(options));
+    const deleted = await deleteAccount(this.ctx, {
+      address: this.account,
+      session,
+      ...signalOf(options),
+    });
+    return { deleted, submitted };
   }
 
   private async prepareAddServerSigner(options: AddServerSignerOptions): Promise<{

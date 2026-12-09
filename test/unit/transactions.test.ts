@@ -5,6 +5,7 @@ import {
   attachServerSignature,
   buildAddSignersTransaction,
   buildRecoveryTransaction,
+  buildRemoveSignersTransaction,
   signedWeight,
 } from '../../src/stellar/transactions.js';
 import { PASSPHRASE } from './helpers/fake-server.js';
@@ -201,6 +202,75 @@ describe('buildRecoveryTransaction', () => {
     expect(() =>
       buildRecoveryTransaction({ account: state, newSigner: state.address }, PASSPHRASE),
     ).toThrow(/new key/);
+  });
+});
+
+describe('buildRemoveSignersTransaction', () => {
+  it("removes a server's key, and says the account can no longer be recovered", () => {
+    const server = Keypair.random().publicKey();
+    const base = account();
+    const state = account({
+      ...base,
+      signers: [...base.signers, { key: server, weight: 1, type: 'ed25519_public_key' }],
+    });
+    const { transaction, analysis } = buildRemoveSignersTransaction(
+      { account: state, keys: [server, server] },
+      PASSPHRASE,
+    );
+    expect(transaction.source).toBe(state.address);
+    expect(transaction.operations).toHaveLength(1);
+    expect(setOptions(transaction.operations[0] as Operation).signer).toEqual({
+      ed25519PublicKey: server,
+      weight: 0,
+    });
+    expect(analysis).toMatchObject({
+      ownerWeight: 1,
+      recoveryWeight: 0,
+      ownerCanReachHigh: true,
+      recoveryCanReachHigh: false,
+    });
+  });
+
+  it("refuses to remove the last of the account's own keys that reach its high threshold", () => {
+    const device = Keypair.random().publicKey();
+    const server = Keypair.random().publicKey();
+    const base = account();
+    const state = account({
+      ...base,
+      thresholds: { low: 10, medium: 10, high: 10 },
+      signers: [
+        { key: base.address, weight: 0, type: 'ed25519_public_key' },
+        { key: device, weight: 10, type: 'ed25519_public_key' },
+        { key: server, weight: 10, type: 'ed25519_public_key' },
+      ],
+    });
+    // The server's key is a recovery server's, so it is not one of the account's own.
+    expect(() =>
+      buildRemoveSignersTransaction(
+        { account: state, keys: [device], otherRecoverySigners: [server] },
+        PASSPHRASE,
+      ),
+    ).toThrow(expect.objectContaining({ name: 'ValidationError', code: 'owner_locked_out' }));
+    // Nothing left that reaches the threshold, whoever's keys they are.
+    expect(() =>
+      buildRemoveSignersTransaction({ account: state, keys: [device, server] }, PASSPHRASE),
+    ).toThrow(expect.objectContaining({ code: 'owner_locked_out' }));
+    expect(
+      buildRemoveSignersTransaction(
+        { account: state, keys: [device], allowUnsafe: true },
+        PASSPHRASE,
+      ).transaction.operations,
+    ).toHaveLength(1);
+  });
+
+  it('validates its input', () => {
+    const state = account();
+    const stranger = Keypair.random().publicKey();
+    for (const keys of [[], [stranger], [state.address], ['GABC']]) {
+      expect(() => buildRemoveSignersTransaction({ account: state, keys }, PASSPHRASE)).toThrow(
+        expect.objectContaining({ name: 'ValidationError' }),
+      );
+    }
   });
 });
 

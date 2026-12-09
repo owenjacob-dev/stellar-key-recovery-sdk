@@ -46,6 +46,7 @@ export {
   type AddServerSignerOptions,
   RecoverySetup,
   type RecoverySetupOptions,
+  type UnregisterOptions,
 } from './flows/setup.js';
 export type { FetchLike, SdkEvent } from './http.js';
 export { NETWORKS, type NetworkName, type NetworkPreset, type X402Network } from './networks.js';
@@ -85,6 +86,7 @@ export type { AccountSigner, AccountState, SubmittedTransaction } from './stella
 export type {
   AddSignersOptions,
   RecoveryTransactionOptions,
+  RemoveSignersOptions,
   SignerAnalysis,
   Thresholds,
   TransactionOptions,
