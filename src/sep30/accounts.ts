@@ -194,11 +194,13 @@ export async function listAccounts(
   ctx: Context,
   request: { readonly session: SessionLike; readonly signal?: AbortSignal },
 ): Promise<RegisteredAccount[]> {
+  // Guards JavaScript callers that leave the request out: there is no stored
+  // session to fall back on, as token stores cannot be listed.
   const response = await ctx.http.api<{ accounts?: WireAccount[] }>({
     method: 'GET',
     url: `${ctx.config.apiUrl}/v1/accounts`,
-    token: requireToken(request.session),
-    signal: request.signal,
+    token: requireToken(request?.session),
+    signal: request?.signal,
   });
   const accounts = response.data?.accounts;
   if (!Array.isArray(accounts)) {
@@ -341,10 +343,10 @@ async function ownerToken(ctx: Context, request: OwnerRequest): Promise<string> 
 function requireToken(session: SessionLike | undefined): string {
   const token = session === undefined ? undefined : tokenOf(session);
   if (typeof token !== 'string' || token === '') {
-    throw new ValidationError('A session is required', {
-      code: 'session_required',
-      field: 'session',
-    });
+    throw new ValidationError(
+      'A session is required: pass the Session that a login or verifyCode returned',
+      { code: 'session_required', field: 'session' },
+    );
   }
   return token;
 }

@@ -309,3 +309,31 @@ describe('accounts.sign', () => {
     expect(server.requests.filter((r) => r.url.includes('/sign/'))).toHaveLength(0);
   });
 });
+
+describe('accounts.list', () => {
+  it('lists the accounts a session gives access to', async () => {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    const session = await verifiedEmail(skr, server, 'person@example.com');
+    await skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner });
+    await skr.accounts.register({
+      address: owner.publicKey(),
+      identities: [
+        { role: 'owner', authMethods: [{ type: 'email', value: 'person@example.com' }] },
+      ],
+    });
+
+    const accounts = await skr.accounts.list({ session });
+    expect(accounts.map((account) => account.address)).toEqual([owner.publicKey()]);
+  });
+
+  it('refuses a missing session, even from JavaScript callers that leave out the request', async () => {
+    const { server, skr } = createTestClient();
+    await expect(skr.accounts.list(undefined as never)).rejects.toMatchObject({
+      name: 'ValidationError',
+      code: 'session_required',
+    });
+    await expect(skr.accounts.list({} as never)).rejects.toBeInstanceOf(ValidationError);
+    expect(server.requests).toHaveLength(0);
+  });
+});

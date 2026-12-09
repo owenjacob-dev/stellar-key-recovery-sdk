@@ -150,7 +150,7 @@ A code is only sent to a phone number or email address that has a prepaid one. C
 
 ```ts
 const quote = await skr.codes.quote({ type: 'phone_number', value: '+15555550100', quantity: 3 });
-// quote.options: [{ asset: 'XLM', amount: '1.4644581', ... }, { asset: 'USDC', amount: '0.18', ... }]
+// quote.options: [{ asset: 'XLM', amount: '1.7113059', ... }, { asset: 'USDC', amount: '0.20988', ... }]
 
 const purchase = await skr.codes.buy({
   type: 'phone_number',

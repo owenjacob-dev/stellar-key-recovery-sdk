@@ -4,7 +4,7 @@ Thank you for helping. Issues and pull requests are welcome.
 
 ## Setup
 
-You need Node 22.12 or later.
+You need Node 22.18 or later (24.11 or later on Node 24), as the build tools do. The SDK itself supports Node 22.12 or later.
 
 ```sh
 npm install
