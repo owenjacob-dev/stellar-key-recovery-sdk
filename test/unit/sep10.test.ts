@@ -13,16 +13,12 @@ describe('loginWithSep10', () => {
     expect(session.expiresAt).toBeGreaterThan(Date.now());
 
     const again = await skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner });
-    expect(again).toBe(session);
+    expect(again).toEqual(session);
     expect(server.requestsTo('GET', '/v1/auth/sep10')).toHaveLength(1);
-    expect(await skr.auth.getSession('sep10', owner.publicKey())).toBe(session);
+    expect(await skr.auth.getSession('sep10', owner.publicKey())).toEqual(session);
 
-    const fresh = await skr.auth.loginWithSep10({
-      account: owner.publicKey(),
-      signer: owner,
-      reuse: false,
-    });
-    expect(fresh).not.toBe(session);
+    await skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner, reuse: false });
+    expect(server.requestsTo('GET', '/v1/auth/sep10')).toHaveLength(2);
   });
 
   it('logs in with a SEP-43 wallet signer', async () => {

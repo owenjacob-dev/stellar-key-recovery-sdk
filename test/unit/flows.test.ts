@@ -453,4 +453,29 @@ describe('sessions the server refuses', () => {
     await expect(setup.registration()).rejects.toMatchObject({ code: 'unauthorized' });
     expect(challenges()).toBe(2);
   });
+
+  it('forgets a stored session the server refuses, but not a newer one', async () => {
+    const { server, skr, owner, challenges, path } = await registeredSetup();
+    const stored = await skr.auth.getSession('sep10', owner.publicKey());
+    expect(stored).toBeDefined();
+
+    const stale: Session = {
+      token: 'stale',
+      kind: 'sep10',
+      subject: owner.publicKey(),
+      expiresAt: undefined,
+    };
+    await expect(
+      skr.accounts.get({ address: owner.publicKey(), session: stale }),
+    ).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(await skr.auth.getSession('sep10', owner.publicKey())).toEqual(stored);
+
+    server.overrides.set(`GET ${path}`, () => json(401, { error: 'unauthorized' }));
+    await expect(skr.accounts.get({ address: owner.publicKey() })).rejects.toMatchObject({
+      code: 'unauthorized',
+    });
+    expect(await skr.auth.getSession('sep10', owner.publicKey())).toBeUndefined();
+    await skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner });
+    expect(challenges()).toBe(2);
+  });
 });

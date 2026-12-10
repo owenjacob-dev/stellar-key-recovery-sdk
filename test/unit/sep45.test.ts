@@ -38,7 +38,7 @@ describe('loginWithSep45', () => {
     );
     await expect(
       skr.auth.loginWithSep45({ account: wallet.address, signer: wallet.signer }),
-    ).resolves.toBe(session);
+    ).resolves.toEqual(session);
   });
 
   it('refuses a challenge whose server entry is not signed by the server key', async () => {

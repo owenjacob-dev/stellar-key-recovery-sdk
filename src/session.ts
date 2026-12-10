@@ -84,9 +84,15 @@ export function sessionFromToken(token: string, kind: SessionKind, subject: stri
  * wants sessions to survive a restart can pass a store backed by secure
  * storage (the Keychain or Keystore on mobile). Tokens are secrets: do not
  * keep them in plain `localStorage`.
+ *
+ * Keys contain only letters, digits, `.`, `-` and `_`, as stores such as
+ * `expo-secure-store` require. `get` may return `null` or `undefined` for a
+ * key it does not hold. If the store fails, the SDK carries on without it
+ * and reports a `token_store_error` event; a session it failed to save is
+ * kept in memory, by that client, until the client is gone.
  */
 export interface TokenStore {
-  get(key: string): Session | undefined | Promise<Session | undefined>;
+  get(key: string): Session | null | undefined | Promise<Session | null | undefined>;
   set(key: string, session: Session): void | Promise<void>;
   delete(key: string): void | Promise<void>;
 }
@@ -113,7 +119,21 @@ export class MemoryTokenStore implements TokenStore {
   }
 }
 
-/** The key a session is stored under. */
+/**
+ * The key a session is stored under, such as
+ * `stellar-key-recovery.testnet.email.person_40example.com`: only letters,
+ * digits, `.`, `-` and `_`. In the subject, every other character is written
+ * as `_` and the hex of each of its UTF-8 bytes, `_` itself included, so no
+ * two subjects share a key.
+ */
 export function sessionKey(network: string, kind: SessionKind, subject: string): string {
-  return `stellar-key-recovery:${network}:${kind}:${subject}`;
+  return `stellar-key-recovery.${network}.${kind}.${escapeKeyPart(subject)}`;
+}
+
+function escapeKeyPart(value: string): string {
+  // encodeURIComponent leaves letters, digits and -_.!~*'() as they are, and
+  // writes every other byte as %XX.
+  return encodeURIComponent(value)
+    .replace(/[_!~*'()]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+    .replace(/%/g, '_');
 }

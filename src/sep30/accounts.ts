@@ -4,11 +4,12 @@ import {
   type Transaction,
   TransactionBuilder,
 } from '@stellar/stellar-sdk';
-import { getValidSession } from '../auth/store.js';
+import { forgetRefusedSession, getValidSession } from '../auth/store.js';
 import type { Context } from '../config.js';
 import { ApiError, SecurityError, ValidationError } from '../errors.js';
+import type { ApiResponse, HttpRequest } from '../http.js';
 import { base64ToBytes } from '../internal/encoding.js';
-import { type SessionLike, tokenOf } from '../session.js';
+import { type Session, type SessionLike, tokenOf } from '../session.js';
 import {
   type AuthMethodType,
   assertAccountAddress,
@@ -115,12 +116,11 @@ export async function registerAccount(
 ): Promise<RegisteredAccount> {
   assertAccountAddress(request.address, 'address');
   const identities = await identitiesToWire(ctx, request.identities, true);
-  const token = await ownerToken(ctx, request);
-  const response = await ctx.http.api<WireAccount>({
+  const bearer = await ownerBearer(ctx, request);
+  const response = await apiAs<WireAccount>(ctx, bearer, {
     method: 'POST',
     url: accountUrl(ctx, request.address),
     json: { identities },
-    token,
     signal: request.signal,
   });
   return accountFromWire(response.data, response.traceId);
@@ -137,12 +137,11 @@ export async function updateAccount(
 ): Promise<RegisteredAccount> {
   assertAccountAddress(request.address, 'address');
   const identities = await identitiesToWire(ctx, request.identities, false);
-  const token = await ownerToken(ctx, request);
-  const response = await ctx.http.api<WireAccount>({
+  const bearer = await ownerBearer(ctx, request);
+  const response = await apiAs<WireAccount>(ctx, bearer, {
     method: 'PUT',
     url: accountUrl(ctx, request.address),
     json: { identities },
-    token,
     signal: request.signal,
   });
   return accountFromWire(response.data, response.traceId);
@@ -155,11 +154,10 @@ export async function updateAccount(
  */
 export async function getAccount(ctx: Context, request: OwnerRequest): Promise<RegisteredAccount> {
   assertAccountAddress(request.address, 'address');
-  const token = await ownerToken(ctx, request);
-  const response = await ctx.http.api<WireAccount>({
+  const bearer = await ownerBearer(ctx, request);
+  const response = await apiAs<WireAccount>(ctx, bearer, {
     method: 'GET',
     url: accountUrl(ctx, request.address),
-    token,
     signal: request.signal,
   });
   return accountFromWire(response.data, response.traceId);
@@ -175,11 +173,10 @@ export async function deleteAccount(
   request: OwnerRequest,
 ): Promise<RegisteredAccount> {
   assertAccountAddress(request.address, 'address');
-  const token = await ownerToken(ctx, request);
-  const response = await ctx.http.api<WireAccount>({
+  const bearer = await ownerBearer(ctx, request);
+  const response = await apiAs<WireAccount>(ctx, bearer, {
     method: 'DELETE',
     url: accountUrl(ctx, request.address),
-    token,
     signal: request.signal,
   });
   return accountFromWire(response.data, response.traceId);
@@ -196,10 +193,9 @@ export async function listAccounts(
 ): Promise<RegisteredAccount[]> {
   // Guards JavaScript callers that leave the request out: there is no stored
   // session to fall back on, as token stores cannot be listed.
-  const response = await ctx.http.api<{ accounts?: WireAccount[] }>({
+  const response = await apiAs<{ accounts?: WireAccount[] }>(ctx, bearerOf(request?.session), {
     method: 'GET',
     url: `${ctx.config.apiUrl}/v1/accounts`,
-    token: requireToken(request?.session),
     signal: request?.signal,
   });
   const accounts = response.data?.accounts;
@@ -243,13 +239,16 @@ export async function signTransaction(
   const transaction = readTransaction(request.transaction, passphrase);
   assertTransactionFor(transaction, request.address);
 
-  const response = await ctx.http.api<{ signature?: string; network_passphrase?: string }>({
-    method: 'POST',
-    url: `${accountUrl(ctx, request.address)}/sign/${encodeURIComponent(request.signingAddress)}`,
-    json: { transaction: transaction.toXdr() },
-    token: requireToken(request.session),
-    signal: request.signal,
-  });
+  const response = await apiAs<{ signature?: string; network_passphrase?: string }>(
+    ctx,
+    bearerOf(request.session),
+    {
+      method: 'POST',
+      url: `${accountUrl(ctx, request.address)}/sign/${encodeURIComponent(request.signingAddress)}`,
+      json: { transaction: transaction.toXdr() },
+      signal: request.signal,
+    },
+  );
   const { signature, network_passphrase: signedPassphrase } = response.data ?? {};
   if (signedPassphrase !== passphrase) {
     throw new SecurityError(
@@ -328,8 +327,14 @@ function accountUrl(ctx: Context, address: string): string {
   return `${ctx.config.apiUrl}/v1/accounts/${encodeURIComponent(address)}`;
 }
 
-async function ownerToken(ctx: Context, request: OwnerRequest): Promise<string> {
-  if (request.session !== undefined) return requireToken(request.session);
+/** A token to send, and its session when there is one the SDK may have stored. */
+interface Bearer {
+  readonly token: string;
+  readonly session: Session | undefined;
+}
+
+async function ownerBearer(ctx: Context, request: OwnerRequest): Promise<Bearer> {
+  if (request.session !== undefined) return bearerOf(request.session);
   const session = await getValidSession(ctx, 'sep10', request.address);
   if (session === undefined) {
     throw new ValidationError(
@@ -337,10 +342,10 @@ async function ownerToken(ctx: Context, request: OwnerRequest): Promise<string> 
       { code: 'session_required', field: 'session' },
     );
   }
-  return session.token;
+  return { token: session.token, session };
 }
 
-function requireToken(session: SessionLike | undefined): string {
+function bearerOf(session: SessionLike | undefined): Bearer {
   const token = session === undefined ? undefined : tokenOf(session);
   if (typeof token !== 'string' || token === '') {
     throw new ValidationError(
@@ -348,7 +353,27 @@ function requireToken(session: SessionLike | undefined): string {
       { code: 'session_required', field: 'session' },
     );
   }
-  return token;
+  return { token, session: typeof session === 'object' ? session : undefined };
+}
+
+/**
+ * Sends a request with a session's token. A stored session the server
+ * refuses (401) is forgotten, so that the next login signs a new challenge
+ * instead of returning it again.
+ */
+async function apiAs<T>(
+  ctx: Context,
+  bearer: Bearer,
+  request: Omit<HttpRequest, 'token'>,
+): Promise<ApiResponse<T>> {
+  try {
+    return await ctx.http.api<T>({ ...request, token: bearer.token });
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'unauthorized' && bearer.session) {
+      await forgetRefusedSession(ctx, bearer.session);
+    }
+    throw error;
+  }
 }
 
 /**
