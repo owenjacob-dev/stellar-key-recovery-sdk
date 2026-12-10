@@ -102,6 +102,8 @@ const result = await recovery.recover({
 
 `recover` builds the transaction and asks the server to sign it with the account's server key. It checks that signature against the transaction hash, and submits once the signatures reach the account's high threshold. If they don't, for example because a second recovery server must sign too, it returns `status: 'incomplete'` with the transaction, so you can collect the rest. You can also pass `additionalSigners`.
 
+Signatures are collected only until they reach the threshold, because the network refuses a transaction that carries one it didn't need (`tx_bad_auth_extra`). Servers are asked in turn, then `additionalSigners`, and each only while weight is missing. The same goes for the setup's own signers when it adds or removes the server's key.
+
 ## Configuration
 
 Only `network` is required.
@@ -113,9 +115,9 @@ Only `network` is required.
 | `horizonUrl`                      | SDF's Horizon for the network             | Horizon server used to load accounts and submit transactions                                                                                                           |
 | `payments`                        | see [Paying for codes](#paying-for-codes) | `preferredAssets`, `maxPricePerCode`, `confirm`, `fallbackToOtherAssets`                                                                                               |
 | `tokenStore`                      | in memory                                 | where sessions are kept, see [Sessions](#sessions)                                                                                                                     |
-| `fetch`                           | the platform's                            | your own `fetch`, for proxies, retries, certificate pinning or tests                                                                                                   |
-| `timeoutMs`                       | `30000`                                   | per request                                                                                                                                                            |
-| `onEvent`                         | —                                         | receives request and response events, for logging and metrics. Events never carry headers, bodies, tokens or query strings.                                            |
+| `fetch`                           | the platform's                            | your own `fetch`, for proxies, retries, certificate pinning or tests. `@x402/stellar` makes its own requests to the RPC server and Horizon while it builds a payment.  |
+| `timeoutMs`                       | `30000`                                   | per request, body included, and per stage of building a payment                                                                                                        |
+| `onEvent`                         | —                                         | receives request, response and `token_store_error` events, for logging and metrics. Events never carry headers, bodies, tokens or query strings.                       |
 | `signingKey`, `webAuthContractId` | from `stellar.toml`                       | Pin the server's keys. A `stellar.toml` that disagrees is refused, and pinning both skips loading it.                                                                  |
 | `clientDomain`                    | —                                         | verify your wallet's domain in logins (SEP-10/SEP-45 `client_domain`)                                                                                                  |
 | `apiUrl`, `homeDomain`            | the network's deployment                  | for staging deployments                                                                                                                                                |
@@ -137,7 +139,7 @@ Wherever the SDK needs a signature, it takes your wallet's signer rather than a 
 | Signer              | Used for                                                          | Accepts                                                                                                                                                                                                                                                             |
 | ------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `TransactionSigner` | SEP-10 logins, adding the server's key, extra recovery signatures | a `Keypair`; a [SEP-43](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0043.md) `signTransaction(xdr, opts)` function; an object with one (Stellar Wallets Kit, Freighter's API, `keypairSigner`); or an array of them for multisig accounts |
-| `PaymentSigner`     | paying for codes                                                  | `{ address, signAuthEntry }`: SEP-43's `signAuthEntry`, as `@x402/stellar`'s `ClientStellarSigner`                                                                                                                                                                  |
+| `PaymentSigner`     | paying for codes                                                  | `{ address, signAuthEntry }` for a `G...` account: SEP-43's `signAuthEntry`, as `@x402/stellar`'s `ClientStellarSigner`. A `C...` account needs a `paymentScheme` that can sign for it.                                                                             |
 | `EntrySigner`       | SEP-45 logins as a contract account                               | a `Keypair`, or `@stellar/stellar-sdk`'s `authorizeEntry` signing callback: return `{ signature, publicKey }`, or `{ signatureScVal }` for contracts with their own signature format, such as passkey wallets                                                       |
 
 `keypairSigner(secretOrKeypair, network)` wraps a key your app holds as both a `TransactionSigner` and a `PaymentSigner`. With a wallet kit:
@@ -149,6 +151,8 @@ const signer = {
   signAuthEntry: (entry, opts) => kit.signAuthEntry(entry, opts),
 };
 ```
+
+SEP-43 tells a wallet which key to sign with (`opts.address`). An object signer can name its own: `{ address, signTransaction }`. A lone signer that names none is given the account's address, and a signer in an array that names none is given no address. With multisig, the SDK asks the signers in order, and stops once their signatures reach the threshold.
 
 A wallet may not change what it signs. If the transaction it returns differs from the one it was given, the SDK throws a `SecurityError`.
 
@@ -164,7 +168,7 @@ const purchase = await skr.codes.buy({
   type: 'phone_number',
   value: '+15555550100',
   quantity: 3,
-  payer: signer, // any account, G... or C..., with XLM or USDC
+  payer: signer, // a G... account with XLM or USDC; a C... account needs a paymentScheme
   confirm: async ({ option }) => window.confirm(`Pay ${option.amount} ${option.asset}?`),
 });
 // purchase.payment: { asset, amount, transaction, payer, ... }
@@ -177,7 +181,13 @@ Before anything is signed, the SDK checks every option the server offers:
 - the asset is XLM or USDC,
 - the price is within `maxPricePerCode` (by default 10 XLM or 1 USDC per code).
 
-Then your `confirm` callback approves the price. If the payer has no trustline, or too little of the preferred asset, the SDK tries the next one (`fallbackToOtherAssets`). The facilitator pays the network fees. Failures are `PaymentError`s with a `code`: `declined`, `price_too_high`, `pay_to_mismatch`, `trustline_missing`, `insufficient_balance`, `payment_refused`, `settlement_failed` and `unavailable`, among others. Nothing is bought when one is thrown.
+Then your `confirm` callback approves the price. The payer signs only the authorization of that one transfer. The payment is built from the RPC server's simulation, so the SDK decodes what the payer is asked to sign. It must be a single `transfer` of the approved amount, on the asset's contract, from the payer to the signing key, with no calls beneath it. Anything else is refused with a `SecurityError` (`unexpected_authorization`), and the payer is never asked.
+
+If the payer has no trustline, or too little of the preferred asset, the SDK tries the next one (`fallbackToOtherAssets`). The facilitator pays the network fees. Failures are `PaymentError`s with a `code`: `declined`, `price_too_high`, `pay_to_mismatch`, `trustline_missing`, `insufficient_balance`, `payment_refused`, `settlement_failed` and `unavailable`, among others. Nothing is bought when one is thrown, except `payment_unknown`.
+
+`payment_unknown` means the signed payment went out but its outcome is unknown. The connection dropped, the request timed out or was cancelled, or the server failed with an error other than 503. The codes may have been bought. The error's `payment` holds the asset, amount, payer and recipient: check the payer's account for that transfer before paying again.
+
+`signal` cancels a purchase at any point. `timeoutMs` bounds building the payment twice, before the payer signs and after, but doesn't count the time the payer takes to sign. Once a purchase is cancelled or timed out, the payer isn't asked to sign, and a signature that comes back late is discarded. A custom `paymentScheme` can be cancelled but isn't timed.
 
 The x402 libraries (and the zod they bring, several hundred KiB) are loaded on the first `buy()`, so bundlers can split them out of your main bundle.
 
@@ -187,26 +197,32 @@ Logins return a `Session` (`{ token, kind, subject, expiresAt }`), which the SDK
 
 ```ts
 const tokenStore: TokenStore = {
-  get: async (key) => JSON.parse((await SecureStore.getItemAsync(key)) ?? 'null') ?? undefined,
+  get: async (key) => JSON.parse((await SecureStore.getItemAsync(key)) ?? 'null'),
   set: (key, session) => SecureStore.setItemAsync(key, JSON.stringify(session)),
   delete: (key) => SecureStore.deleteItemAsync(key),
 };
 ```
 
+Keys contain only letters, digits, `.`, `-` and `_`, as `expo-secure-store` requires, and `get` may return `null` for a missing key. If the store fails, the SDK carries on and reports a `token_store_error` event. A session it couldn't read means signing in again. A session it couldn't save is still returned, and the client keeps it in memory until the app closes.
+
+When the API refuses a stored session (a 401), the SDK forgets it, so the next login signs a new challenge. The setup flow then logs in again, once, by itself.
+
 ## Errors
 
 Everything the SDK throws is a `StellarKeyRecoveryError`, with a stable `code` and, when there was an API response, its `traceId`. Quote the `traceId` when reporting a problem.
 
-| Class                | When                                                                                                                                                                                |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ApiError`           | The API answered with an error. `status`, `serverMessage`, and for a refused SEP-10/SEP-45 challenge, `reason` (such as `threshold_not_met`).                                       |
-| `NetworkError`       | The request did not complete: `network_error`, `timeout`, `aborted`                                                                                                                 |
-| `ValidationError`    | The SDK refused the input before sending anything, such as a malformed phone number or an identity without a verification token. `field` says which.                                |
-| `SecurityError`      | A response failed a security check, for example a challenge not signed by the server key, a wrong network, a signature that does not verify, or a wallet that changed a transaction |
-| `PaymentError`       | Buying codes failed                                                                                                                                                                 |
-| `HorizonError`       | Horizon refused a request or transaction. `resultCodes` holds codes such as `tx_bad_auth`.                                                                                          |
-| `RecoveryError`      | An account can't be recovered as asked: `no_identity`, `no_access`, `server_not_signer`, `session_expired`                                                                          |
-| `ConfigurationError` | The SDK isn't configured for the request, such as buying codes on pubnet without `rpcUrl`                                                                                           |
+| Class                | When                                                                                                                                                                                                                                                 |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ApiError`           | The API answered with an error. `status`, `serverMessage`, and for a refused SEP-10/SEP-45 challenge, `reason` (such as `threshold_not_met`).                                                                                                        |
+| `NetworkError`       | The request did not complete: `network_error`, `timeout`, `aborted`                                                                                                                                                                                  |
+| `ValidationError`    | The SDK refused the input before sending anything, such as a malformed phone number or an identity without a verification token. `field` says which.                                                                                                 |
+| `SecurityError`      | A response failed a security check, for example a challenge not signed by the server key, a wrong network, a signature that does not verify, a wallet that changed a transaction, or a payer asked to sign something other than the payment approved |
+| `PaymentError`       | Buying codes failed. With `payment_unknown`, the payment went out but its outcome is unknown: see [Paying for codes](#paying-for-codes)                                                                                                              |
+| `HorizonError`       | Horizon refused a request or transaction. `resultCodes` holds codes such as `tx_bad_auth`.                                                                                                                                                           |
+| `RecoveryError`      | An account can't be recovered as asked: `no_identity`, `no_access`, `server_not_signer`, `session_expired`                                                                                                                                           |
+| `ConfigurationError` | The SDK isn't configured for the request, such as buying codes on pubnet without `rpcUrl`                                                                                                                                                            |
+
+An `ApiError` with code `unavailable` (a 503) from `verifyCode` means the code wasn't checked, for example because the server was busy. Try the same code again shortly, rather than asking for a new one.
 
 Every method that makes a request takes an `AbortSignal` (`signal`) for cancellation.
 
@@ -223,7 +239,7 @@ The flows are built on namespaces you can use directly:
 ## Platforms
 
 - **Browsers.** Allow these in your Content Security Policy's `connect-src`: the API, the home domain (for `stellar.toml`), Horizon, and, for payments, your RPC server.
-- **React Native and Expo.** Follow `@stellar/stellar-sdk`'s [React Native notes](https://github.com/stellar/js-stellar-sdk#usage-with-react-native): import a `crypto.getRandomValues()` polyfill such as `react-native-get-random-values` before any SDK code, so you can generate keys. The SDK itself needs only `fetch`, `AbortController` and `atob`, which React Native 0.74+ provides. Buying codes also goes through `@x402/core`, which needs `TextEncoder` and `TextDecoder`, and `@stellar/stellar-sdk`'s RPC client, which reads `URL.protocol`. If your runtime lacks them, polyfill both before buying codes: Hermes has long had no `TextDecoder`, and React Native's built-in `URL` throws from most getters. For example, use `react-native-url-polyfill/auto` and a UTF-8 `TextDecoder` such as `@bacons/text-decoder`. Expo documents its own [URL](https://docs.expo.dev/versions/latest/sdk/url) and [encoding](https://docs.expo.dev/versions/latest/sdk/encoding) support.
+- **React Native and Expo.** Use React Native 0.79 or later (Expo SDK 53 or later). Its Metro resolves package `exports`, which `@x402/fetch` and `@x402/stellar` need. On older versions, set `resolver.unstable_enablePackageExports = true` in `metro.config.js`. Follow `@stellar/stellar-sdk`'s [React Native notes](https://github.com/stellar/js-stellar-sdk#usage-with-react-native): import a `crypto.getRandomValues()` polyfill such as `react-native-get-random-values` before any SDK code, so you can generate keys. The SDK needs `fetch`, `AbortController`, `atob`, `TextEncoder` and `TextDecoder`. `@stellar/stellar-sdk` creates a `TextEncoder` and a `TextDecoder` as soon as it is imported. If your runtime lacks them (Hermes has long had no `TextDecoder`), load a polyfill such as `@bacons/text-decoder` before you import the SDK. Buying codes also uses `@stellar/stellar-sdk`'s RPC client, which reads `URL.protocol`, and React Native's built-in `URL` throws from most getters, so add `react-native-url-polyfill/auto`. Expo documents its own [URL](https://docs.expo.dev/versions/latest/sdk/url) and [encoding](https://docs.expo.dev/versions/latest/sdk/encoding) support.
 - **Node** 22.12 or later, as ESM or CommonJS.
 
 ## Security
@@ -234,7 +250,7 @@ The SDK verifies before it signs or sends:
 - A SEP-10 challenge must be signed by the server key, for the right home and web auth domains, and unexecutable (via `readChallengeTx`). The wallet must sign exactly that transaction.
 - Every SEP-45 entry must authorize only `web_auth_verify` on the server's web auth contract, with no sub-invocations and identical arguments. The server entry must carry a valid signature from the server key. Only your entries are signed, each until the expiration the server issued.
 - A server signature must verify against the transaction hash for the configured network before it is attached.
-- x402 payments must go to the server's signing key, on the right network, in XLM or USDC, within your price limit.
+- x402 payments must go to the server's signing key, on the right network, in XLM or USDC, within your price limit. The payer signs only the authorization of that transfer, decoded and checked first.
 - Adding or removing signers is analysed first, and refused if it would lock the owner out.
 
 Your wallet is still responsible for generating and storing keys, protecting session tokens, and choosing a recovery policy that fits your users. See [SECURITY.md](SECURITY.md) to report a vulnerability.

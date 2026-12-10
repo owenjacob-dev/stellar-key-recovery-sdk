@@ -66,6 +66,10 @@ export async function requestCode(ctx: Context, options: RequestCodeOptions): Pr
  * A wrong, expired or already used code fails with an `ApiError` of code
  * `unauthorized`: ask for a new one. After five wrong codes, no code for the
  * value can be checked, or sent, until 10 minutes after the last was sent.
+ *
+ * An `ApiError` of code `unavailable` (503) means the code was not checked,
+ * for example because the server is checking too many at once: try the same
+ * code again shortly, rather than asking for a new one.
  */
 export async function verifyCode(ctx: Context, options: VerifyCodeOptions): Promise<Session> {
   const value = normalizeIdentityValue(options.type, options.value);
