@@ -6,7 +6,7 @@
 // They create fresh accounts with friendbot, so they need no secrets, and
 // they delete the registrations they make.
 
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { keypairSigner, StellarKeyRecovery } from '../../src/index.js';
 
@@ -62,6 +62,21 @@ describe.skipIf(!enabled)('testnet', () => {
     expect(server.webAuthContractId).toBe(
       'CCA6SGZCJ3KHGTI6WEDRXWXN5DMFGDXWSSJUMDVY53G4WDR7D37PRPAH',
     );
+  });
+
+  it('accepts a real SEP-45 challenge, and signs it in the form the server reads', async () => {
+    // A full SEP-45 login needs a deployed account contract whose __check_auth
+    // accepts the signature. Without one, the server refuses only at that last
+    // step, authorization_failed: the SDK verified the challenge and the
+    // server's signature, and the server read the signed entries back.
+    const account = StrKey.encodeContract(crypto.getRandomValues(new Uint8Array(32)));
+    await expect(
+      skr.auth.loginWithSep45({ account, signer: Keypair.random(), reuse: false }),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      code: 'bad_request',
+      reason: 'authorization_failed',
+    });
   });
 
   it('sets up recovery: registers the account and adds the server key as a signer', async () => {
