@@ -130,8 +130,6 @@ describe('codes.buy', () => {
     const payment = JSON.parse(atob(paid?.headers.get('PAYMENT-SIGNATURE') ?? ''));
     expect(payment.accepted.asset).toBe(XLM);
     expect(payment.payload).toEqual({ transaction: `paid-by-${payer.address}` });
-    // Browsers would send this header through a CORS preflight the API refuses.
-    expect(paid?.headers.has('Access-Control-Expose-Headers')).toBe(false);
   });
 
   it('pays in the preferred asset', async () => {

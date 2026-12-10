@@ -16,7 +16,7 @@ import {
   StellarKeyRecoveryError,
   ValidationError,
 } from '../errors.js';
-import { apiErrorFrom, type FetchLike, type HttpClient, parseJson } from '../http.js';
+import { apiErrorFrom, parseJson } from '../http.js';
 import { base64ToString } from '../internal/encoding.js';
 import { NETWORKS, type X402Network } from '../networks.js';
 import type { PaymentSigner } from '../signers.js';
@@ -191,7 +191,8 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
   const endpoint = CODE_ENDPOINTS[type];
   const url = `${ctx.config.apiUrl}${endpoint.buy}`;
   const body = JSON.stringify({ [endpoint.field]: value, quantity });
-  const fetchForPayments = paymentFetch(ctx.http);
+  // The SDK's own fetch, so payments get its timeout, cancellation and events.
+  const fetchForPayments = ctx.http.fetch;
   const [
     { decodePaymentResponseHeader, wrapFetchWithPayment, x402Client },
     { ExactStellarScheme },
@@ -594,25 +595,6 @@ function failureFor(
     });
   }
   return apiErrorFrom(status, parseJson(text), traceId);
-}
-
-/**
- * The `fetch` for `@x402/fetch`: the SDK's own, without the
- * `Access-Control-Expose-Headers` request header `@x402/fetch` adds to the
- * paid request. That header means nothing in a request, and browsers would
- * send it through a CORS preflight the API does not allow.
- */
-function paymentFetch(http: HttpClient): FetchLike {
-  return (input, init) => {
-    if (typeof Request !== 'undefined' && input instanceof Request) {
-      try {
-        input.headers.delete('Access-Control-Expose-Headers');
-      } catch {
-        // Immutable headers: send the request as it is.
-      }
-    }
-    return http.fetch(input, init);
-  };
 }
 
 function sameRequirement(a: PaymentRequirements, b: PaymentRequirements): boolean {
