@@ -4,7 +4,7 @@ import { ConfigurationError, SecurityError, ValidationError } from '../errors.js
 import { type Session, sessionFromToken } from '../session.js';
 import { signTransactionWith, signTransactionWithAll, type TransactionSigner } from '../signers.js';
 import { webAuthDomainOf } from '../stellar-toml.js';
-import { isAccountAddress, isMuxedAddress } from '../validation.js';
+import { describeValue, isAccountAddress, isMuxedAddress } from '../validation.js';
 import { getValidSession, storeSession } from './store.js';
 
 export interface Sep10LoginOptions {
@@ -34,10 +34,18 @@ interface ChallengeResponse {
 
 /** Logs in as a Stellar account with SEP-10. */
 export async function loginWithSep10(ctx: Context, options: Sep10LoginOptions): Promise<Session> {
+  return (await sep10Login(ctx, options)).session;
+}
+
+/** {@link loginWithSep10}, saying whether the session is a stored one it reused. */
+export async function sep10Login(
+  ctx: Context,
+  options: Sep10LoginOptions,
+): Promise<{ session: Session; reused: boolean }> {
   const { account, memo } = options;
   if (!isAccountAddress(account) && !isMuxedAddress(account)) {
     throw new ValidationError(
-      `account must be a Stellar account (G... or M...), got ${JSON.stringify(account)}`,
+      `account must be a Stellar account (G... or M...), got ${describeValue(account)}`,
       {
         code: 'invalid_address',
         field: 'account',
@@ -54,7 +62,7 @@ export async function loginWithSep10(ctx: Context, options: Sep10LoginOptions): 
   const subject = memo === undefined ? account : `${account}:${memo}`;
   if (options.reuse !== false) {
     const stored = await getValidSession(ctx, 'sep10', subject);
-    if (stored !== undefined) return stored;
+    if (stored !== undefined) return { session: stored, reused: true };
   }
 
   const server = await ctx.serverConfig(options.signal);
@@ -119,12 +127,9 @@ export async function loginWithSep10(ctx: Context, options: Sep10LoginOptions): 
     });
   }
 
-  let signed: Transaction = await signTransactionWithAll(
-    read.tx,
-    options.signer,
-    passphrase,
-    isAccountAddress(account) ? account : undefined,
-  );
+  let signed: Transaction = await signTransactionWithAll(read.tx, options.signer, passphrase, {
+    ...(isAccountAddress(account) && { address: account }),
+  });
   if (clientDomain?.signTransaction !== undefined) {
     signed = await signTransactionWith(signed, clientDomain.signTransaction, passphrase);
   }
@@ -143,7 +148,7 @@ export async function loginWithSep10(ctx: Context, options: Sep10LoginOptions): 
   }
   const session = sessionFromToken(token, 'sep10', subject);
   await storeSession(ctx, session);
-  return session;
+  return { session, reused: false };
 }
 
 function describe(cause: unknown): string {

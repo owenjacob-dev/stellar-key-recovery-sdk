@@ -44,6 +44,8 @@ export interface LedgerAccount {
 interface Registration {
   identities: { role?: string; auth_methods: { type: string; value: string }[] }[];
   signingKey: Keypair;
+  /** Keys the server signed with before, still listed during a rotation. */
+  previousKeys?: Keypair[];
 }
 
 type Handler = (request: RecordedRequest, url: URL) => Response | Promise<Response>;
@@ -480,8 +482,10 @@ export class FakeServer {
     const registration = this.registrations.get(address);
     if (!registration || (subject !== address && !listsSubject(registration, subject)))
       return json(404, { error: 'not found' });
-    if (registration.signingKey.publicKey() !== signingAddress)
-      return json(404, { error: 'not found' });
+    const signingKey = [registration.signingKey, ...(registration.previousKeys ?? [])].find(
+      (key) => key.publicKey() === signingAddress,
+    );
+    if (signingKey === undefined) return json(404, { error: 'not found' });
     const { transaction } = JSON.parse(request.body) as { transaction: string };
     const tx = TransactionBuilder.fromXdr(transaction, PASSPHRASE);
     if (tx instanceof FeeBumpTransaction)
@@ -492,7 +496,7 @@ export class FakeServer {
     ) {
       return json(400, { error: 'transaction is not for the account' });
     }
-    const signature = registration.signingKey.sign(tx.hash());
+    const signature = signingKey.sign(tx.hash());
     return json(200, {
       signature: btoa(String.fromCharCode(...signature)),
       network_passphrase: PASSPHRASE,
@@ -506,7 +510,9 @@ export class FakeServer {
         ...(identity.role !== undefined && { role: identity.role }),
         ...(identity.auth_methods.some((m) => m.value === subject) && { authenticated: true }),
       })),
-      signers: [{ key: registration.signingKey.publicKey() }],
+      signers: [registration.signingKey, ...(registration.previousKeys ?? [])].map((key) => ({
+        key: key.publicKey(),
+      })),
     };
   }
 
@@ -538,16 +544,8 @@ export class FakeServer {
       const state = this.ledger.get(tx.source);
       if (!state) return txFailure('tx_no_source_account');
       if (BigInt(tx.sequence) !== state.sequence + 1n) return txFailure('tx_bad_seq');
-      let weight = 0;
-      for (const [key, signerWeight] of state.signers) {
-        const keypair = Keypair.fromPublicKey(key);
-        if (
-          signerWeight > 0 &&
-          tx.signatures.some((s) => keypair.verify(tx.hash(), s.signature.value))
-        )
-          weight += signerWeight;
-      }
-      if (weight === 0 || weight < state.thresholds.high) return txFailure('tx_bad_auth');
+      const auth = checkSignatures(tx, state);
+      if (auth !== 'ok') return txFailure(auth);
       state.sequence += 1n;
       for (const op of tx.operations) {
         if (op.type !== 'setOptions') return txFailure('tx_failed', ['op_not_supported']);
@@ -566,6 +564,37 @@ export class FakeServer {
     }
     return json(404, { title: 'Resource Missing', status: 404 });
   }
+}
+
+/**
+ * Checks a transaction's signatures as stellar-core does: for the source
+ * account at its low threshold, then for its operations at the high threshold
+ * (every set_options here changes signers or thresholds). Each check counts
+ * signatures in order, each signer once, and stops as soon as they reach the
+ * threshold; a signature that no check used fails the transaction.
+ */
+function checkSignatures(
+  tx: Transaction,
+  state: LedgerAccount,
+): 'ok' | 'tx_bad_auth' | 'tx_bad_auth_extra' {
+  const used = new Set<number>();
+  const check = (needed: number): boolean => {
+    const remaining = new Map([...state.signers].filter(([, weight]) => weight > 0));
+    let weight = 0;
+    for (const [index, signature] of tx.signatures.entries()) {
+      for (const [key, signerWeight] of remaining) {
+        if (!Keypair.fromPublicKey(key).verify(tx.hash(), signature.signature.value)) continue;
+        used.add(index);
+        remaining.delete(key);
+        weight += signerWeight;
+        if (weight >= needed) return true;
+        break;
+      }
+    }
+    return false;
+  };
+  if (!check(state.thresholds.low) || !check(state.thresholds.high)) return 'tx_bad_auth';
+  return used.size === tx.signatures.length ? 'ok' : 'tx_bad_auth_extra';
 }
 
 function authEntry(

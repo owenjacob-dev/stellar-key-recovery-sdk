@@ -25,17 +25,24 @@ export type SignTransactionFunction = (
  * Something that signs Stellar transactions: a `Keypair`, a SEP-43
  * `signTransaction` function, or an object with one (a wallet kit, or
  * {@link keypairSigner}).
+ *
+ * The SDK passes SEP-43's `address`, the key to sign with, to an object's
+ * `signTransaction` when the object names it: give the object an `address`
+ * when its key is not the account's own, such as a co-signer's or the new key
+ * after a recovery. A signer that names no key gets the account's address
+ * when it signs alone, and none in a group.
  */
 export type TransactionSigner =
   | Keypair
   | SignTransactionFunction
-  | { signTransaction: SignTransactionFunction };
+  | { readonly signTransaction: SignTransactionFunction; readonly address?: string };
 
 /**
- * What pays for codes: an account (`G...` or `C...`) and a SEP-43
- * `signAuthEntry` that signs the Soroban authorization entry of the payment.
- * This is `ClientStellarSigner` from `@x402/stellar`; wallet kits provide one,
- * and so does {@link keypairSigner}.
+ * What pays for codes: an account and a SEP-43 `signAuthEntry` that signs
+ * the Soroban authorization entry of the payment. This is
+ * `ClientStellarSigner` from `@x402/stellar`; wallet kits provide one, and so
+ * does {@link keypairSigner}. The built-in payment scheme pays from `G...`
+ * accounts; a contract account (`C...`) needs a `paymentScheme` that signs for it.
  */
 export type PaymentSigner = ClientStellarSigner;
 
@@ -178,18 +185,35 @@ export async function signTransactionWith(
   return signed;
 }
 
+export interface SignWithAllOptions {
+  /** The account the transaction is for: SEP-43's `address` for a lone signer that names no key. */
+  readonly address?: string;
+  /** Stops before the next signer once this returns true, such as when the threshold is reached. */
+  readonly done?: (transaction: Transaction) => boolean;
+}
+
 /** Signs a transaction with several signers in turn. */
 export async function signTransactionWithAll(
   transaction: Transaction,
   signers: TransactionSigner | readonly TransactionSigner[],
   networkPassphrase: string,
-  address?: string,
+  options: SignWithAllOptions = {},
 ): Promise<Transaction> {
+  const list: readonly TransactionSigner[] = Array.isArray(signers) ? signers : [signers];
   let signed = transaction;
-  for (const signer of Array.isArray(signers) ? signers : [signers]) {
+  for (const signer of list) {
+    if (options.done?.(signed)) break;
+    const address = keyOf(signer) ?? (list.length === 1 ? options.address : undefined);
     signed = await signTransactionWith(signed, signer, networkPassphrase, address);
   }
   return signed;
+}
+
+/** The key a signer object says it signs with, if it names one. */
+function keyOf(signer: TransactionSigner): string | undefined {
+  if (typeof signer !== 'object' || signer === null || isKeypair(signer)) return undefined;
+  const address: unknown = (signer as { address?: unknown }).address;
+  return typeof address === 'string' && address !== '' ? address : undefined;
 }
 
 function describe(cause: unknown): string {

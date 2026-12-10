@@ -5,9 +5,9 @@ import {
   type VerifyCodeOptions,
   verifyCode,
 } from '../auth/codes.js';
-import { loginWithSep10 } from '../auth/sep10.js';
+import { sep10Login } from '../auth/sep10.js';
 import type { Context } from '../config.js';
-import { HorizonError, ValidationError } from '../errors.js';
+import { ApiError, HorizonError, ValidationError } from '../errors.js';
 import {
   type BuyCodesOptions,
   buyCodes,
@@ -25,12 +25,18 @@ import {
   updateAccount,
 } from '../sep30/accounts.js';
 import type { Session } from '../session.js';
-import { type PaymentSigner, signTransactionWithAll, type TransactionSigner } from '../signers.js';
-import { loadAccount, type SubmittedTransaction, submitTransaction } from '../stellar/horizon.js';
+import type { PaymentSigner, TransactionSigner } from '../signers.js';
+import {
+  type AccountState,
+  loadAccount,
+  type SubmittedTransaction,
+  submitTransaction,
+} from '../stellar/horizon.js';
 import {
   buildAddSignersTransaction,
   buildRemoveSignersTransaction,
   type SignerAnalysis,
+  signForNetwork,
   type Thresholds,
   type TransactionOptions,
 } from '../stellar/transactions.js';
@@ -111,15 +117,10 @@ export class RecoverySetup {
   }
 
   /** Logs in as the account with SEP-10, reusing a stored session that is still valid. */
-  login(
+  async login(
     options: { readonly reuse?: boolean; readonly signal?: AbortSignal } = {},
   ): Promise<Session> {
-    return loginWithSep10(this.ctx, {
-      account: this.account,
-      signer: this.signer,
-      ...(options.reuse !== undefined && { reuse: options.reuse }),
-      ...(options.signal !== undefined && { signal: options.signal }),
-    });
+    return (await this.sep10Login(options)).session;
   }
 
   /** What buying codes costs, without paying. */
@@ -128,7 +129,7 @@ export class RecoverySetup {
   }
 
   /** Buys codes for a phone number or email address, paid by `payer`. */
-  buyCodes(
+  async buyCodes(
     options: Omit<BuyCodesOptions, 'payer'> & { readonly payer?: PaymentSigner },
   ): Promise<CodesPurchase> {
     const payer = options.payer ?? this.payer;
@@ -159,13 +160,14 @@ export class RecoverySetup {
     readonly identities: readonly Identity[];
     readonly signal?: AbortSignal;
   }): Promise<RegisteredAccount> {
-    const session = await this.login(options.signal ? { signal: options.signal } : {});
-    return registerAccount(this.ctx, {
-      address: this.account,
-      identities: options.identities,
-      session,
-      ...signalOf(options),
-    });
+    return this.asOwner(options, (session) =>
+      registerAccount(this.ctx, {
+        address: this.account,
+        identities: options.identities,
+        session,
+        ...signalOf(options),
+      }),
+    );
   }
 
   /** Replaces the account's identities with the ones given. */
@@ -173,19 +175,21 @@ export class RecoverySetup {
     readonly identities: readonly Identity[];
     readonly signal?: AbortSignal;
   }): Promise<RegisteredAccount> {
-    const session = await this.login(options.signal ? { signal: options.signal } : {});
-    return updateAccount(this.ctx, {
-      address: this.account,
-      identities: options.identities,
-      session,
-      ...signalOf(options),
-    });
+    return this.asOwner(options, (session) =>
+      updateAccount(this.ctx, {
+        address: this.account,
+        identities: options.identities,
+        session,
+        ...signalOf(options),
+      }),
+    );
   }
 
   /** Returns the account's registration. */
   async registration(options: { readonly signal?: AbortSignal } = {}): Promise<RegisteredAccount> {
-    const session = await this.login(options);
-    return getAccount(this.ctx, { address: this.account, session, ...signalOf(options) });
+    return this.asOwner(options, (session) =>
+      getAccount(this.ctx, { address: this.account, session, ...signalOf(options) }),
+    );
   }
 
   /**
@@ -209,12 +213,13 @@ export class RecoverySetup {
     analysis: SignerAnalysis;
     signingKey: string;
   }> {
-    const { transaction, analysis, signingKey, alreadyDone } =
+    const { transaction, analysis, signingKey, alreadyDone, account } =
       await this.prepareAddServerSigner(options);
     if (alreadyDone) return { submitted: undefined, analysis, signingKey };
-    const signed = await signTransactionWithAll(
+    const signed = await signForNetwork(
       transaction,
       this.signer,
+      account,
       this.ctx.config.networkPassphrase,
       this.account,
     );
@@ -259,21 +264,49 @@ export class RecoverySetup {
         },
         this.ctx.config.networkPassphrase,
       );
-      const signed = await signTransactionWithAll(
+      const signed = await signForNetwork(
         transaction,
         this.signer,
+        account,
         this.ctx.config.networkPassphrase,
         this.account,
       );
       submitted = await submitTransaction(this.ctx, signed, options.signal);
     }
-    const session = await this.login(signalOf(options));
-    const deleted = await deleteAccount(this.ctx, {
-      address: this.account,
-      session,
-      ...signalOf(options),
-    });
+    const deleted = await this.asOwner(options, (session) =>
+      deleteAccount(this.ctx, { address: this.account, session, ...signalOf(options) }),
+    );
     return { deleted, submitted };
+  }
+
+  /**
+   * Runs a request as the account's owner. If the server refuses a stored
+   * session (revoked, or expired before the device's clock says), it logs in
+   * again with a new challenge and tries once more.
+   */
+  private async asOwner<T>(
+    options: { readonly signal?: AbortSignal },
+    run: (session: Session) => Promise<T>,
+  ): Promise<T> {
+    const { session, reused } = await this.sep10Login(signalOf(options));
+    try {
+      return await run(session);
+    } catch (error) {
+      if (!reused || !(error instanceof ApiError && error.code === 'unauthorized')) throw error;
+      return run((await this.sep10Login({ ...signalOf(options), reuse: false })).session);
+    }
+  }
+
+  private sep10Login(options: {
+    readonly reuse?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<{ session: Session; reused: boolean }> {
+    return sep10Login(this.ctx, {
+      account: this.account,
+      signer: this.signer,
+      ...(options.reuse !== undefined && { reuse: options.reuse }),
+      ...(options.signal !== undefined && { signal: options.signal }),
+    });
   }
 
   private async prepareAddServerSigner(options: AddServerSignerOptions): Promise<{
@@ -281,6 +314,7 @@ export class RecoverySetup {
     analysis: SignerAnalysis;
     signingKey: string;
     alreadyDone: boolean;
+    account: AccountState;
   }> {
     const registration = options.registration ?? (await this.registration(signalOf(options)));
     const signingKey = registration.signers[0]?.key;
@@ -311,7 +345,7 @@ export class RecoverySetup {
     const alreadyDone =
       transaction.operations.length === 1 &&
       account.signers.some((signer) => signer.key === signingKey && signer.weight === weight);
-    return { transaction, analysis, signingKey, alreadyDone };
+    return { transaction, analysis, signingKey, alreadyDone, account };
   }
 }
 

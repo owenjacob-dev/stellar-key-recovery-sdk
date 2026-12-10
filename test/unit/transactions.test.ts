@@ -6,6 +6,8 @@ import {
   buildAddSignersTransaction,
   buildRecoveryTransaction,
   buildRemoveSignersTransaction,
+  dropUnusedSignatures,
+  requiredWeight,
   signedWeight,
 } from '../../src/stellar/transactions.js';
 import { PASSPHRASE } from './helpers/fake-server.js';
@@ -310,5 +312,78 @@ describe('signatures', () => {
     expect(signedWeight(tx, withCosigner)).toEqual({ weight: 3, signers: [cosigner.publicKey()] });
     tx.sign(state.keypair);
     expect(signedWeight(tx, withCosigner).weight).toBe(4);
+  });
+});
+
+describe('dropUnusedSignatures', () => {
+  // A recovery transaction for an account with two recovery servers' keys and a friend's.
+  function recovering(thresholds = { low: 0, medium: 0, high: 2 }) {
+    const [serverA, serverB, friend, stranger] = [1, 2, 3, 4].map(() => Keypair.random());
+    const state = account({ thresholds });
+    const withSigners: AccountState = {
+      ...state,
+      signers: [
+        { key: state.address, weight: 0, type: 'ed25519_public_key' },
+        { key: (serverA as Keypair).publicKey(), weight: 1, type: 'ed25519_public_key' },
+        { key: (serverB as Keypair).publicKey(), weight: 1, type: 'ed25519_public_key' },
+        { key: (friend as Keypair).publicKey(), weight: 2, type: 'ed25519_public_key' },
+      ],
+    };
+    const transaction = buildRecoveryTransaction(
+      { account: withSigners, newSigner: Keypair.random().publicKey(), weight: 2 },
+      PASSPHRASE,
+    );
+    return {
+      account: withSigners,
+      transaction,
+      keys: { serverA, serverB, friend, stranger } as Record<string, Keypair>,
+    };
+  }
+  const signers = (transaction: { signatures: { hint: { value: Uint8Array } }[] }) =>
+    transaction.signatures.map(({ hint }) => Array.from(hint.value).join(','));
+  const hintOf = (keypair: Keypair) => Array.from(keypair.signatureHint()).join(',');
+
+  it('needs the high threshold, the low one if higher, and at least 1', () => {
+    expect(requiredWeight(account())).toBe(1);
+    expect(requiredWeight(account({ thresholds: { low: 1, medium: 2, high: 3 } }))).toBe(3);
+    expect(requiredWeight(account({ thresholds: { low: 4, medium: 2, high: 3 } }))).toBe(4);
+  });
+
+  it('drops the signatures after the threshold is reached, as stellar-core leaves them unused', () => {
+    const { account: state, transaction, keys } = recovering();
+    for (const key of [keys.friend, keys.serverA, keys.serverB]) transaction.sign(key as Keypair);
+    expect(dropUnusedSignatures(transaction, state)).toBe(2);
+    expect(signers(transaction)).toEqual([hintOf(keys.friend as Keypair)]);
+  });
+
+  it('keeps every signature the threshold needs, in order', () => {
+    const { account: state, transaction, keys } = recovering();
+    for (const key of [keys.serverA, keys.serverB, keys.friend]) transaction.sign(key as Keypair);
+    expect(dropUnusedSignatures(transaction, state)).toBe(2);
+    expect(signers(transaction)).toEqual([
+      hintOf(keys.serverA as Keypair),
+      hintOf(keys.serverB as Keypair),
+    ]);
+  });
+
+  it('leaves alone an account with signers it cannot count, such as a hash(x)', () => {
+    const { account: state, transaction, keys } = recovering();
+    const withHashSigner: AccountState = {
+      ...state,
+      signers: [...state.signers, { key: 'XHASH', weight: 1, type: 'sha256_hash' }],
+    };
+    for (const key of [keys.friend, keys.serverA, keys.stranger]) transaction.sign(key as Keypair);
+    expect(dropUnusedSignatures(transaction, withHashSigner)).toBe(3);
+    expect(transaction.signatures).toHaveLength(3);
+  });
+
+  it('drops signatures from keys that are not signers, and repeated ones', () => {
+    const { account: state, transaction, keys } = recovering();
+    transaction.sign(keys.stranger as Keypair);
+    transaction.sign(keys.serverA as Keypair);
+    transaction.sign(keys.serverA as Keypair);
+    // Not enough to reach the threshold: every useful signature stays, for more to be added.
+    expect(dropUnusedSignatures(transaction, state)).toBe(1);
+    expect(signers(transaction)).toEqual([hintOf(keys.serverA as Keypair)]);
   });
 });

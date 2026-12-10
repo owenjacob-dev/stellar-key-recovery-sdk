@@ -4,10 +4,12 @@ import {
   Operation,
   type Transaction,
   TransactionBuilder,
+  type xdr,
 } from '@stellar/stellar-sdk';
 import { SecurityError, ValidationError } from '../errors.js';
 import { base64ToBytes, bytesEqual } from '../internal/encoding.js';
 import { verifySignature } from '../sep30/accounts.js';
+import { signTransactionWithAll, type TransactionSigner } from '../signers.js';
 import { assertAccountAddress, assertInteger } from '../validation.js';
 import type { AccountState } from './horizon.js';
 
@@ -358,6 +360,88 @@ export function signedWeight(
     }
   }
   return { weight, signers };
+}
+
+/**
+ * The signature weight that a transaction changing an account's signers
+ * needs: the account's high threshold, or its low threshold if that is higher
+ * (the transaction itself needs that much), and at least 1.
+ */
+export function requiredWeight(account: AccountState): number {
+  return Math.max(account.thresholds.high, account.thresholds.low, 1);
+}
+
+/**
+ * Removes the signatures stellar-core would not use, as it rejects a
+ * transaction that carries any (`tx_bad_auth_extra`). It counts signatures in
+ * order, each signer once, and stops as soon as they reach the weight needed,
+ * so a signature from a key that is not a signer, a second one from the same
+ * key, and any after that weight is reached are left over.
+ *
+ * An account with other kinds of signer (hash(x), pre-authorized transaction
+ * or signed payload) is counted in ways this does not model, so its
+ * transactions keep every signature.
+ *
+ * @returns the weight of the signatures kept
+ */
+export function dropUnusedSignatures(
+  transaction: Transaction,
+  account: AccountState,
+  needed: number = requiredWeight(account),
+): number {
+  if (account.signers.some((signer) => signer.weight > 0 && signer.type !== 'ed25519_public_key')) {
+    return signedWeight(transaction, account).weight;
+  }
+  const hash = transaction.hash();
+  const remaining = account.signers.flatMap((signer) => {
+    if (signer.weight <= 0 || signer.type !== 'ed25519_public_key') return [];
+    try {
+      const keypair = Keypair.fromPublicKey(signer.key);
+      return [{ keypair, hint: keypair.signatureHint(), weight: Math.min(signer.weight, 255) }];
+    } catch {
+      return [];
+    }
+  });
+  const kept: xdr.DecoratedSignature[] = [];
+  let weight = 0;
+  for (const signature of transaction.signatures) {
+    const index = remaining.findIndex(
+      ({ keypair, hint }) =>
+        bytesEqual(signature.hint.value, hint) && keypair.verify(hash, signature.signature.value),
+    );
+    const signer = remaining[index];
+    if (signer === undefined) continue;
+    remaining.splice(index, 1);
+    kept.push(signature);
+    weight += signer.weight;
+    if (weight >= needed) break;
+  }
+  transaction.signatures.splice(0, transaction.signatures.length, ...kept);
+  return weight;
+}
+
+/**
+ * Signs a transaction bound for the network with each signer in turn, until
+ * the signatures reach the weight it needs: no signer is asked for one that
+ * stellar-core would refuse as extra. Then drops any signature it would not
+ * use anyway, such as one from a key that is not a signer of the account.
+ *
+ * @param address - the account, passed to a lone signer that names no key of its own
+ */
+export async function signForNetwork(
+  transaction: Transaction,
+  signers: TransactionSigner | readonly TransactionSigner[],
+  account: AccountState,
+  networkPassphrase: string,
+  address?: string,
+): Promise<Transaction> {
+  const needed = requiredWeight(account);
+  const signed = await signTransactionWithAll(transaction, signers, networkPassphrase, {
+    ...(address !== undefined && { address }),
+    done: (current) => signedWeight(current, account).weight >= needed,
+  });
+  dropUnusedSignatures(signed, account, needed);
+  return signed;
 }
 
 /** Analyses who can reach the high threshold, given every signer's weight. */

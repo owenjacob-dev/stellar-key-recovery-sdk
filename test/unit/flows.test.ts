@@ -1,4 +1,4 @@
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, type Transaction, TransactionBuilder } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import {
   keypairSigner,
@@ -6,11 +6,12 @@ import {
   RecoveryError,
   type RequestCodeOptions,
   type Session,
+  type SignTransactionFunction,
   StellarKeyRecovery,
   ValidationError,
   type VerifyCodeOptions,
 } from '../../src/index.js';
-import { type FakeServer, json } from './helpers/fake-server.js';
+import { type FakeServer, json, PASSPHRASE } from './helpers/fake-server.js';
 import { createTestClient } from './helpers/sdk.js';
 
 const fakeScheme: PaymentSchemeFactory = (payer) => ({
@@ -88,7 +89,7 @@ describe('setting up and recovering an account', () => {
       newSigner: newKey.publicKey(),
       removeSigners: [owner.publicKey()],
     });
-    expect(result).toMatchObject({ status: 'submitted', signedWeight: 1, requiredWeight: 0 });
+    expect(result).toMatchObject({ status: 'submitted', signedWeight: 1, requiredWeight: 1 });
     expect(result.serverSignatures.map((s) => s.signingAddress)).toEqual([signingKey]);
     const ledger = server.ledger.get(owner.publicKey());
     expect(ledger?.signers.get(newKey.publicKey())).toBe(1);
@@ -205,13 +206,15 @@ describe('setting up and recovering an account', () => {
     });
     server.overrides.set('GET /v1/accounts', () => json(401, { error: 'unauthorized' }));
     await expect(recovery.findAccounts()).rejects.toMatchObject({ code: 'session_expired' });
+    expect(recovery.sessions).toEqual([]);
+    await expect(recovery.findAccounts()).rejects.toMatchObject({ code: 'no_identity' });
   });
 
   it('needs a payer to buy codes when the signer cannot pay', async () => {
     const { skr } = createTestClient();
     const owner = Keypair.random();
     const setup = skr.setup({ account: owner.publicKey(), signer: owner });
-    expect(() => setup.buyCodes({ type: 'email', value: 'person@example.com' })).toThrow(
+    await expect(setup.buyCodes({ type: 'email', value: 'person@example.com' })).rejects.toThrow(
       ValidationError,
     );
   });
@@ -264,5 +267,190 @@ describe('turning recovery off', () => {
       expect(server.requestsTo('POST', '/transactions')).toHaveLength(transactions);
       expect(server.registrations.has(owner.publicKey())).toBe(false);
     }
+  });
+});
+
+/** A SEP-43 wallet holding `key`, recording the address it is asked to sign as. */
+function wallet(key: Keypair, asked: (string | undefined)[] = []): SignTransactionFunction {
+  return async (xdr, opts) => {
+    asked.push(opts?.address);
+    const transaction = TransactionBuilder.fromXdr(xdr, PASSPHRASE) as Transaction;
+    transaction.sign(key);
+    return { signedTxXdr: transaction.toXdr(), signerAddress: key.publicKey() };
+  };
+}
+
+/** An account registered on the fake server, whose signing key is a signer at weight 1. */
+function registered(server: FakeServer, options: Parameters<FakeServer['createAccount']>[1] = {}) {
+  const owner = Keypair.random();
+  const friend = Keypair.random();
+  const signingKey = Keypair.random();
+  server.createAccount(owner.publicKey(), options);
+  server.registrations.set(owner.publicKey(), {
+    identities: [
+      {
+        role: 'friend',
+        auth_methods: [{ type: 'stellar_address', value: friend.publicKey() }],
+      },
+    ],
+    signingKey,
+  });
+  server.ledger.get(owner.publicKey())?.signers.set(signingKey.publicKey(), 1);
+  return { owner, friend, signingKey };
+}
+
+describe('collecting only the signatures the network counts', () => {
+  it("asks one server when its signature is enough, though another's key is a signer too", async () => {
+    const { server } = createTestClient();
+    const { owner, friend, signingKey } = registered(server);
+    // The server is rotating its key: the old one is still a signer, and can still sign.
+    const previous = Keypair.random();
+    const registration = server.registrations.get(owner.publicKey());
+    if (registration) registration.previousKeys = [previous];
+    server.ledger.get(owner.publicKey())?.signers.set(previous.publicKey(), 1);
+
+    const recovery = newDevice(server).recovery();
+    await recovery.loginWithSep10({ account: friend.publicKey(), signer: friend });
+    const result = await recovery.recover({
+      account: owner.publicKey(),
+      newSigner: Keypair.random().publicKey(),
+    });
+    expect(result).toMatchObject({ status: 'submitted', signedWeight: 1, requiredWeight: 1 });
+    expect(result.serverSignatures.map((s) => s.signingAddress)).toEqual([signingKey.publicKey()]);
+    expect(result.transaction.signatures).toHaveLength(1);
+    expect(server.requests.filter((r) => r.url.includes('/sign/'))).toHaveLength(1);
+  });
+
+  it('asks additional signers only for the weight the server lacks', async () => {
+    const { server } = createTestClient();
+    const cosigner = Keypair.random();
+    const { owner, friend } = registered(server, {
+      thresholds: { low: 0, medium: 0, high: 2 },
+      signers: { [cosigner.publicKey()]: 1 },
+    });
+    const asked: (string | undefined)[] = [];
+    const recovery = newDevice(server).recovery();
+    await recovery.loginWithSep10({ account: friend.publicKey(), signer: friend });
+    const result = await recovery.recover({
+      account: owner.publicKey(),
+      newSigner: Keypair.random().publicKey(),
+      additionalSigners: [cosigner, wallet(Keypair.random(), asked)],
+    });
+    expect(result).toMatchObject({ status: 'submitted', signedWeight: 2, requiredWeight: 2 });
+    expect(result.transaction.signatures).toHaveLength(2);
+    expect(asked).toEqual([]);
+  });
+
+  it('asks no additional signer when the server is enough', async () => {
+    const { server } = createTestClient();
+    const { owner, friend } = registered(server);
+    const asked: (string | undefined)[] = [];
+    const recovery = newDevice(server).recovery();
+    await recovery.loginWithSep10({ account: friend.publicKey(), signer: friend });
+    const result = await recovery.recover({
+      account: owner.publicKey(),
+      newSigner: Keypair.random().publicKey(),
+      additionalSigners: wallet(Keypair.random(), asked),
+    });
+    expect(result.status).toBe('submitted');
+    expect(asked).toEqual([]);
+  });
+
+  it('signs a setup change with only as many of its signers as the account needs', async () => {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    const cosigner = Keypair.random();
+    server.createAccount(owner.publicKey(), {
+      thresholds: { low: 1, medium: 1, high: 1 },
+      signers: { [cosigner.publicKey()]: 1 },
+    });
+    const asked: (string | undefined)[] = [];
+    const setup = skr.setup({
+      account: owner.publicKey(),
+      signer: [owner, wallet(cosigner, asked)],
+    });
+    const registration = await setup.register({
+      identities: [
+        {
+          role: 'friend',
+          authMethods: [{ type: 'stellar_address', value: Keypair.random().publicKey() }],
+        },
+      ],
+    });
+    // The SEP-10 challenge goes to every signer, and names no key to the one that names none.
+    expect(asked).toEqual([undefined]);
+
+    const added = await setup.addServerSigner({ registration });
+    expect(added.submitted?.hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(asked).toEqual([undefined]);
+  });
+});
+
+describe('signers that hold other keys', () => {
+  it('asks a SEP-43 signer to sign as the key it names', async () => {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    const cosigner = Keypair.random();
+    server.createAccount(owner.publicKey(), {
+      thresholds: { low: 2, medium: 2, high: 2 },
+      signers: { [cosigner.publicKey()]: 1 },
+    });
+    const asked: (string | undefined)[] = [];
+    const ownerAsked: (string | undefined)[] = [];
+    await skr.auth.loginWithSep10({
+      account: owner.publicKey(),
+      signer: [
+        { address: owner.publicKey(), signTransaction: wallet(owner, ownerAsked) },
+        { address: cosigner.publicKey(), signTransaction: wallet(cosigner, asked) },
+      ],
+    });
+    expect(ownerAsked).toEqual([owner.publicKey()]);
+    expect(asked).toEqual([cosigner.publicKey()]);
+  });
+
+  it('names the account to a lone signer', async () => {
+    const { skr } = createTestClient();
+    const owner = Keypair.random();
+    const asked: (string | undefined)[] = [];
+    await skr.auth.loginWithSep10({ account: owner.publicKey(), signer: wallet(owner, asked) });
+    expect(asked).toEqual([owner.publicKey()]);
+  });
+});
+
+describe('sessions the server refuses', () => {
+  async function registeredSetup() {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    server.createAccount(owner.publicKey());
+    const setup = skr.setup({ account: owner.publicKey(), signer: owner });
+    await setup.register({
+      identities: [
+        {
+          role: 'friend',
+          authMethods: [{ type: 'stellar_address', value: Keypair.random().publicKey() }],
+        },
+      ],
+    });
+    const challenges = () => server.requestsTo('GET', '/v1/auth/sep10').length;
+    return { server, skr, owner, setup, challenges, path: `/v1/accounts/${owner.publicKey()}` };
+  }
+
+  it('logs in again when the server refuses the session the setup reused', async () => {
+    const { server, owner, setup, challenges, path } = await registeredSetup();
+    expect(challenges()).toBe(1);
+    // As after the server revoked its tokens: the device still thinks the session valid.
+    server.overrides.set(`GET ${path}`, () => {
+      server.overrides.delete(`GET ${path}`);
+      return json(401, { error: 'unauthorized' });
+    });
+    await expect(setup.registration()).resolves.toMatchObject({ address: owner.publicKey() });
+    expect(challenges()).toBe(2);
+  });
+
+  it('logs in again only once', async () => {
+    const { server, setup, challenges, path } = await registeredSetup();
+    server.overrides.set(`GET ${path}`, () => json(401, { error: 'unauthorized' }));
+    await expect(setup.registration()).rejects.toMatchObject({ code: 'unauthorized' });
+    expect(challenges()).toBe(2);
   });
 });

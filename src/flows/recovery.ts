@@ -17,12 +17,15 @@ import {
   signTransaction,
 } from '../sep30/accounts.js';
 import { isSessionExpired, type Session } from '../session.js';
-import { signTransactionWithAll, type TransactionSigner } from '../signers.js';
+import type { TransactionSigner } from '../signers.js';
 import { loadAccount, submitTransaction } from '../stellar/horizon.js';
 import {
   attachServerSignature,
   buildRecoveryTransaction,
+  dropUnusedSignatures,
+  requiredWeight,
   signedWeight,
+  signForNetwork,
   type TransactionOptions,
 } from '../stellar/transactions.js';
 import { assertAccountAddress } from '../validation.js';
@@ -47,8 +50,8 @@ export interface RecoverOptions extends TransactionOptions {
    */
   readonly removeSigners?: readonly string[];
   /**
-   * Other signers to sign the transaction with after the server, when the
-   * server's signature alone does not reach the high threshold.
+   * Other signers to sign the transaction with after the server, in turn,
+   * while the signatures do not yet reach the high threshold.
    */
   readonly additionalSigners?: TransactionSigner | readonly TransactionSigner[];
   /** Submit the transaction once its signatures reach the high threshold. Default: `true`. */
@@ -70,7 +73,10 @@ export interface RecoveryResult {
   readonly hash: string;
   /** The total weight of the valid signatures on the transaction. */
   readonly signedWeight: number;
-  /** The weight the transaction needs: the account's high threshold. */
+  /**
+   * The weight the transaction needs: the account's high threshold, and at
+   * least 1 (its low threshold, if that is higher).
+   */
   readonly requiredWeight: number;
   readonly serverSignatures: readonly ServerSignature[];
   /** The ledger the transaction was included in, once submitted. */
@@ -153,9 +159,11 @@ export class AccountRecovery {
           ...(options.signal && { signal: options.signal }),
         });
       } catch (error) {
-        // An expired or revoked session proves nothing: skip it.
+        // An expired or revoked session proves nothing: skip it, and drop it.
         if (error instanceof ApiError && error.code === 'unauthorized') {
           rejected = error;
+          const index = this.held.indexOf(session);
+          if (index !== -1) this.held.splice(index, 1);
           continue;
         }
         throw error;
@@ -182,9 +190,11 @@ export class AccountRecovery {
 
   /**
    * Recovers an account: builds a transaction that adds `newSigner`, has the
-   * server sign it with each of its keys that is a signer of the account,
-   * checks each signature, adds `additionalSigners`' signatures, and, once
-   * they reach the account's high threshold, submits it.
+   * server sign it with its keys that are signers of the account, checks each
+   * signature, adds `additionalSigners`' signatures, and, once they reach the
+   * account's high threshold, submits it. It collects signatures only until
+   * they reach the threshold, as the network refuses a transaction with more
+   * than it needs.
    *
    * @throws {RecoveryError} `no_access` if no identity proven gives access to
    *   the account, or `server_not_signer` if the server's key is not a signer
@@ -227,8 +237,11 @@ export class AccountRecovery {
     );
 
     const session = recoverable.sessions[0] as Session;
+    const needed = requiredWeight(account);
+    const reached = (): boolean => signedWeight(transaction, account).weight >= needed;
     const serverSignatures: ServerSignature[] = [];
     for (const signingAddress of serverKeys) {
+      if (reached()) break;
       const signature = await signTransaction(this.ctx, {
         address: options.account,
         signingAddress,
@@ -239,22 +252,22 @@ export class AccountRecovery {
       attachServerSignature(transaction, signature);
       serverSignatures.push(signature);
     }
-    if (options.additionalSigners !== undefined) {
-      transaction = await signTransactionWithAll(
+    if (options.additionalSigners !== undefined && !reached()) {
+      transaction = await signForNetwork(
         transaction,
         options.additionalSigners,
+        account,
         passphrase,
       );
     }
 
-    const { weight } = signedWeight(transaction, account);
-    const requiredWeight = account.thresholds.high;
-    const complete = weight > 0 && weight >= requiredWeight;
+    const weight = dropUnusedSignatures(transaction, account, needed);
+    const complete = weight >= needed;
     const result = {
       transaction,
       hash: bytesToHex(transaction.hash()),
       signedWeight: weight,
-      requiredWeight,
+      requiredWeight: needed,
       serverSignatures,
     };
     if (!complete) return { ...result, status: 'incomplete', ledger: undefined };
