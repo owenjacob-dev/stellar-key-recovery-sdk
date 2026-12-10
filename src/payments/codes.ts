@@ -1,4 +1,4 @@
-import type { PaymentRequirements } from '@x402/fetch';
+import type { PaymentRequirements, SchemeNetworkClient } from '@x402/fetch';
 import { CODE_ENDPOINTS } from '../auth/codes.js';
 import type {
   Context,
@@ -10,17 +10,28 @@ import type {
 import {
   ApiError,
   ConfigurationError,
+  NetworkError,
   PaymentError,
   type PaymentErrorCode,
   type RejectedPaymentOption,
+  SecurityError,
   StellarKeyRecoveryError,
   ValidationError,
 } from '../errors.js';
-import { apiErrorFrom, parseJson } from '../http.js';
+import { apiErrorFrom, type FetchLike, parseJson } from '../http.js';
 import { base64ToString } from '../internal/encoding.js';
+import { parseHttpUrl } from '../internal/url.js';
 import { NETWORKS, type X402Network } from '../networks.js';
 import type { PaymentSigner } from '../signers.js';
-import { assertInteger, type CodeIdentityType, normalizeIdentityValue } from '../validation.js';
+import {
+  assertInteger,
+  type CodeIdentityType,
+  describeValue,
+  isAccountAddress,
+  isContractAddress,
+  normalizeIdentityValue,
+} from '../validation.js';
+import { type ApprovedTransfer, checkPaymentAuthorization } from './authorization.js';
 
 /** Stellar assets have 7 decimal places. */
 const DECIMALS = 7;
@@ -158,12 +169,22 @@ export async function quoteCodes(ctx: Context, options: QuoteCodesOptions): Prom
  * Before signing, the SDK checks the server's offer: the payment goes to the
  * server's signing key from `stellar.toml`, on the configured network, in XLM
  * or USDC, for no more than `maxPricePerCode` per code. Then the `confirm`
- * callback, if any, approves the price.
+ * callback, if any, approves the price. The payer then signs only the
+ * authorization of that one transfer: the SDK decodes what it is asked to
+ * sign, and refuses anything else.
+ *
+ * The caller's `signal` cancels the purchase. Building the payment through
+ * the RPC server is timed like a request (`timeoutMs`), once before the payer
+ * signs and once after; the time the payer takes to sign is not counted.
  *
  * An account cannot pay for codes once it needs recovering, so buy them at
  * registration, while the wallet still holds its keys.
  *
- * @throws {PaymentError} when the payment is declined, refused or fails
+ * @throws {PaymentError} when the payment is declined, refused or fails, and
+ *   `payment_unknown` when it was sent but its outcome is unknown, as when the
+ *   connection drops before the answer: the codes may have been bought
+ * @throws {SecurityError} `unexpected_authorization` when the payer is asked
+ *   to sign anything but the transfer approved
  */
 export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<CodesPurchase> {
   const { type, value, quantity } = readRequest(options);
@@ -179,27 +200,46 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
       field: 'payer',
     });
   }
+  const customScheme = ctx.config.paymentScheme;
+  if (
+    !isAccountAddress(payer.address) &&
+    !(customScheme !== undefined && isContractAddress(payer.address))
+  ) {
+    throw new ValidationError(
+      isContractAddress(payer.address)
+        ? 'The payer is a contract account (C...), and the built-in payment scheme pays from G... accounts only: pass a paymentScheme that signs for it'
+        : `payer.address must be a Stellar account (G...), got ${describeValue(payer.address)}`,
+      { code: 'invalid_signer', field: 'payer' },
+    );
+  }
   const preferences = resolvePreferences(ctx, options);
   const rpcUrl = ctx.config.rpcUrl;
-  if (rpcUrl === undefined && ctx.config.paymentScheme === undefined) {
-    throw new ConfigurationError(
-      `Paying for codes on ${ctx.config.network} needs a Stellar RPC server: pass rpcUrl (see https://developers.stellar.org/docs/data/apis/rpc/providers)`,
-      { code: 'rpc_url_required' },
-    );
+  if (customScheme === undefined) {
+    if (rpcUrl === undefined) {
+      throw new ConfigurationError(
+        `Paying for codes on ${ctx.config.network} needs a Stellar RPC server: pass rpcUrl (see https://developers.stellar.org/docs/data/apis/rpc/providers)`,
+        { code: 'rpc_url_required' },
+      );
+    }
+    // @x402/stellar allows an http: RPC server on testnet only.
+    if (ctx.config.network === 'pubnet' && parseHttpUrl(rpcUrl)?.protocol === 'http') {
+      throw new ConfigurationError(
+        'The built-in payment scheme needs an https: RPC server on pubnet: give rpcUrl an https: URL, or pass a paymentScheme',
+        { code: 'invalid_config' },
+      );
+    }
   }
   const server = await ctx.serverConfig(options.signal);
   const endpoint = CODE_ENDPOINTS[type];
   const url = `${ctx.config.apiUrl}${endpoint.buy}`;
   const body = JSON.stringify({ [endpoint.field]: value, quantity });
-  // The SDK's own fetch, so payments get its timeout, cancellation and events.
-  const fetchForPayments = ctx.http.fetch;
   const [
     { decodePaymentResponseHeader, wrapFetchWithPayment, x402Client },
     { ExactStellarScheme },
   ] = await loadX402();
 
   const excluded = new Set<PaymentAsset>();
-  let previousFailure: PaymentError | undefined;
+  let previousFailure: StellarKeyRecoveryError | undefined;
   for (;;) {
     const state: {
       acceptable: readonly EvaluatedOption[];
@@ -208,6 +248,8 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
       declined: boolean;
       confirmError: unknown;
       creationError: unknown;
+      /** Whether a request carrying the signed payment has gone out. */
+      paymentSent: boolean;
     } = {
       acceptable: [],
       rejected: [],
@@ -215,15 +257,38 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
       declined: false,
       confirmError: undefined,
       creationError: undefined,
+      paymentSent: false,
     };
 
-    const scheme =
-      ctx.config.paymentScheme?.(payer, {
+    // A custom scheme is not timed: the SDK cannot tell when its payer is signing.
+    const deadline = new PaymentDeadline(
+      customScheme === undefined ? ctx.config.timeoutMs : undefined,
+      options.signal,
+    );
+    const guarded = guardPayer(payer, deadline, () => {
+      const selected = state.selected;
+      return (
+        selected && {
+          contractId: selected.contractId,
+          from: payer.address,
+          to: selected.payTo,
+          amount: BigInt(selected.atomicAmount),
+          networkPassphrase: ctx.config.networkPassphrase,
+        }
+      );
+    });
+    const scheme = withDeadline(
+      customScheme?.(guarded, {
         network: ctx.config.x402Network,
         rpcUrl: rpcUrl ?? '',
         horizonUrl: ctx.config.horizonUrl,
       }) ??
-      new ExactStellarScheme(payer, { url: rpcUrl as string, horizonUrl: ctx.config.horizonUrl });
+        new ExactStellarScheme(guarded, {
+          url: rpcUrl as string,
+          horizonUrl: ctx.config.horizonUrl,
+        }),
+      deadline,
+    );
     const client = new x402Client(
       (_version, requirements) => requirements[0] as PaymentRequirements,
     )
@@ -275,6 +340,12 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
         state.creationError = error;
       });
 
+    // The SDK's own fetch, so payments get its timeout, cancellation and events.
+    const fetchForPayments: FetchLike = (input, init) => {
+      if (carriesPayment(input, init)) state.paymentSent = true;
+      return ctx.http.fetch(input, init);
+    };
+
     let response: Response;
     try {
       response = await wrapFetchWithPayment(fetchForPayments as typeof globalThis.fetch, client)(
@@ -287,6 +358,17 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
         },
       );
     } catch (error) {
+      // Once the payment has gone out, a failure no longer means nothing was bought.
+      if (state.paymentSent) {
+        throw paymentUnknown(
+          state.selected,
+          payer.address,
+          `no answer came back (${describe(error)})`,
+          {
+            cause: error,
+          },
+        );
+      }
       if (error instanceof StellarKeyRecoveryError) throw error;
       const asset = state.selected?.asset;
       if (state.declined) {
@@ -316,7 +398,7 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
         // Every option was refused, or was already tried.
         throw previousFailure ?? noAcceptableOption(state.rejected);
       }
-      const message = error instanceof Error ? error.message : String(error);
+      const message = describe(error);
       if (message.startsWith('Failed to parse payment requirements')) {
         throw new ApiError('The API answered 402 without a valid PAYMENT-REQUIRED header', {
           code: 'invalid_response',
@@ -338,7 +420,9 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
     }
 
     const traceId = response.headers.get('X-Trace-Id') ?? undefined;
-    const text = await response.text();
+    // The SDK's fetch has read the body already; a body that still cannot be
+    // read must not hide codes that were bought.
+    const text = await response.text().catch(() => '');
     const selected = state.selected;
     if (response.status === 200 && selected !== undefined) {
       const bought = (parseJson(text) as { quantity?: unknown } | undefined)?.quantity;
@@ -396,8 +480,177 @@ export async function buyCodes(ctx: Context, options: BuyCodesOptions): Promise<
       }
       throw failure;
     }
+    // 503 says nothing was bought; any other server failure says nothing either way.
+    if (state.paymentSent && response.status >= 500 && response.status !== 503) {
+      throw paymentUnknown(
+        selected,
+        payer.address,
+        `the server failed (${response.status}) without saying whether it was settled`,
+        { traceId },
+      );
+    }
     throw failureFor(response.status, text, traceId, selected?.asset);
   }
+}
+
+/**
+ * Bounds building a payment. The caller's signal cancels it, and with a
+ * timeout, each stage of it may take that long: the one before the payer
+ * signs, and the one after. The time the payer takes to sign is not counted.
+ * Once building has stopped, the payer is not asked to sign, and a signature
+ * it still returns is not used.
+ */
+class PaymentDeadline {
+  private readonly timeoutMs: number | undefined;
+  private readonly signal: AbortSignal | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private stopped: NetworkError | undefined;
+  private onStop: ((error: NetworkError) => void) | undefined;
+
+  constructor(timeoutMs: number | undefined, signal: AbortSignal | undefined) {
+    this.timeoutMs = timeoutMs;
+    this.signal = signal;
+  }
+
+  /** Runs `build`, failing early if the signal aborts or a stage takes too long. */
+  async run<T>(build: () => Promise<T>): Promise<T> {
+    if (this.signal?.aborted) this.stop(aborted());
+    this.check();
+    const stop = new Promise<never>((_, reject) => {
+      this.onStop = reject;
+    });
+    const onAbort = (): void => this.stop(aborted());
+    this.signal?.addEventListener('abort', onAbort, { once: true });
+    this.startStage();
+    try {
+      return await Promise.race([build(), stop]);
+    } finally {
+      clearTimeout(this.timer);
+      this.signal?.removeEventListener('abort', onAbort);
+      this.onStop = undefined;
+    }
+  }
+
+  /** @throws {NetworkError} if building the payment has stopped */
+  check(): void {
+    if (this.stopped !== undefined) throw this.stopped;
+  }
+
+  /** Stops the clock, while the payer signs. */
+  pause(): void {
+    clearTimeout(this.timer);
+  }
+
+  /** Starts the clock for a stage. */
+  startStage(): void {
+    clearTimeout(this.timer);
+    const timeoutMs = this.timeoutMs;
+    if (timeoutMs === undefined || this.stopped !== undefined || this.onStop === undefined) return;
+    this.timer = setTimeout(() => {
+      this.stop(
+        new NetworkError(`Building the payment took longer than ${timeoutMs} ms`, {
+          code: 'timeout',
+        }),
+      );
+    }, timeoutMs);
+  }
+
+  private stop(error: NetworkError): void {
+    if (this.stopped !== undefined) return;
+    this.stopped = error;
+    clearTimeout(this.timer);
+    this.onStop?.(error);
+  }
+}
+
+function aborted(): NetworkError {
+  return new NetworkError('Building the payment was aborted', { code: 'aborted' });
+}
+
+/** A scheme whose payment building `deadline` bounds. */
+function withDeadline(scheme: SchemeNetworkClient, deadline: PaymentDeadline): SchemeNetworkClient {
+  return {
+    scheme: scheme.scheme,
+    ...(scheme.schemeHooks !== undefined && { schemeHooks: scheme.schemeHooks }),
+    ...(scheme.findDefaultAsset !== undefined && {
+      findDefaultAsset: scheme.findDefaultAsset.bind(scheme),
+    }),
+    createPaymentPayload: (x402Version, requirements, context) =>
+      deadline.run(() => scheme.createPaymentPayload(x402Version, requirements, context)),
+  };
+}
+
+/**
+ * The payer as the scheme gets it: it signs only the approved transfer, not
+ * once building the payment has stopped, and keeps the wallet's `this`.
+ */
+function guardPayer(
+  payer: PaymentSigner,
+  deadline: PaymentDeadline,
+  approved: () => ApprovedTransfer | undefined,
+): PaymentSigner {
+  return {
+    address: payer.address,
+    signAuthEntry: async (authEntry, opts) => {
+      const transfer = approved();
+      if (transfer === undefined) {
+        throw new SecurityError('The payer was asked to sign before a payment was approved', {
+          code: 'unexpected_authorization',
+        });
+      }
+      checkPaymentAuthorization(authEntry, transfer);
+      deadline.check();
+      deadline.pause();
+      try {
+        // Called as a method, so that a wallet object that uses `this` works.
+        const signed = await payer.signAuthEntry(authEntry, opts);
+        deadline.check();
+        return signed;
+      } finally {
+        deadline.startStage();
+      }
+    },
+  };
+}
+
+/** Whether a request carries an x402 payment. */
+function carriesPayment(input: RequestInfo | URL, init: RequestInit | undefined): boolean {
+  const has = (headers: unknown): boolean =>
+    typeof (headers as Headers | undefined)?.has === 'function' &&
+    (headers as Headers).has('PAYMENT-SIGNATURE');
+  if (typeof input === 'object' && 'headers' in input && has(input.headers)) return true;
+  return (
+    init?.headers !== undefined && typeof Headers !== 'undefined' && has(new Headers(init.headers))
+  );
+}
+
+function paymentUnknown(
+  selected: PaymentOption | undefined,
+  payer: string,
+  why: string,
+  extra: { readonly cause?: unknown; readonly traceId?: string | undefined },
+): PaymentError {
+  return new PaymentError(
+    `The payment was sent, but ${why}: the codes may have been bought. Check the payer's account before paying again`,
+    {
+      code: 'payment_unknown',
+      asset: selected?.asset,
+      payment: selected && {
+        asset: selected.asset,
+        amount: selected.amount,
+        atomicAmount: selected.atomicAmount,
+        payTo: selected.payTo,
+        payer,
+        network: selected.network,
+      },
+      ...(extra.traceId !== undefined && { traceId: extra.traceId }),
+      ...(extra.cause !== undefined && { cause: extra.cause }),
+    },
+  );
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function readRequest(options: QuoteCodesOptions): {
@@ -534,7 +787,9 @@ function noAcceptableOption(rejected: readonly RejectedPaymentOption[]): Payment
   return new PaymentError(message, { code, rejected });
 }
 
-function creationFailure(error: unknown, asset: PaymentAsset | undefined): PaymentError {
+function creationFailure(error: unknown, asset: PaymentAsset | undefined): StellarKeyRecoveryError {
+  // The SDK's own errors, from its checks of what the payer signs or its deadline.
+  if (error instanceof StellarKeyRecoveryError) return error;
   const name = error instanceof Error ? error.name : '';
   const message = error instanceof Error ? error.message : String(error);
   // Matched by name: @x402/stellar's CommonJS entry points each carry their own copies of these classes.
@@ -560,7 +815,7 @@ function creationFailure(error: unknown, asset: PaymentAsset | undefined): Payme
 }
 
 function canFallBack(
-  failure: PaymentError,
+  failure: StellarKeyRecoveryError,
   acceptable: readonly EvaluatedOption[],
   excluded: ReadonlySet<PaymentAsset>,
   preferences: ResolvedPreferences,

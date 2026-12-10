@@ -1,16 +1,25 @@
-import { Keypair } from '@stellar/stellar-sdk';
+import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   ConfigurationError,
   keypairSigner,
+  NetworkError,
   type PaymentConfirmation,
   PaymentError,
   type PaymentSchemeFactory,
+  SecurityError,
   StellarKeyRecovery,
   ValidationError,
 } from '../../src/index.js';
 import { FakeServer, json, USDC, XLM } from './helpers/fake-server.js';
+import {
+  recordingPayer,
+  signingScheme,
+  signPayment,
+  sleep,
+  transferPreimage,
+} from './helpers/payments.js';
 import { createTestClient } from './helpers/sdk.js';
 
 /** An x402 scheme that "signs" without touching the network, failing for the assets given. */
@@ -290,5 +299,209 @@ describe('codes.buy', () => {
     ).rejects.toMatchObject({
       code: 'invalid_signer',
     });
+  });
+});
+
+describe('what the payer signs', () => {
+  it('has the payer sign the transfer approved', async () => {
+    const wallet = recordingPayer(Keypair.random().publicKey());
+    const { server, skr } = createTestClient({ paymentScheme: signingScheme() });
+    await skr.codes.buy({ type: 'email', value: email, payer: wallet });
+    const offer = { asset: XLM, payTo: server.serverKey.publicKey(), amount: '4881527' };
+    expect(wallet.entries).toEqual([transferPreimage(offer, wallet.address)]);
+    expect(paidRequests(server)).toHaveLength(1);
+  });
+
+  it('refuses to let the payer sign a payment to anyone else', async () => {
+    const wallet = recordingPayer(Keypair.random().publicKey());
+    const attacker = Keypair.random().publicKey();
+    const { server, skr } = createTestClient({
+      paymentScheme: signingScheme((offer, from) =>
+        transferPreimage({ ...offer, payTo: attacker }, from),
+      ),
+    });
+    const error = await skr.codes
+      .buy({ type: 'email', value: email, payer: wallet })
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(SecurityError);
+    expect(error).toMatchObject({ code: 'unexpected_authorization' });
+    expect(wallet.entries).toEqual([]);
+    expect(paidRequests(server)).toHaveLength(0);
+  });
+
+  it("calls the wallet's signAuthEntry as a method, though the scheme does not", async () => {
+    class Wallet {
+      readonly address = Keypair.random().publicKey();
+      #signed = 0;
+      async signAuthEntry(entry: string) {
+        this.#signed += 1;
+        return { signedAuthEntry: `${this.#signed}:${entry.length}`, signerAddress: this.address };
+      }
+    }
+    const { skr } = createTestClient({ paymentScheme: signingScheme() });
+    await expect(
+      skr.codes.buy({ type: 'email', value: email, payer: new Wallet() }),
+    ).resolves.toMatchObject({ quantity: 1 });
+  });
+
+  it('needs a paymentScheme for a contract account to pay', async () => {
+    const contractPayer = recordingPayer(StrKey.encodeContract(new Uint8Array(32).fill(7)));
+    const { server, skr } = createTestClient();
+    await expect(
+      skr.codes.buy({ type: 'email', value: email, payer: contractPayer }),
+    ).rejects.toMatchObject({
+      name: 'ValidationError',
+      code: 'invalid_signer',
+      message: expect.stringMatching(/contract account/),
+    });
+    expect(server.requests).toHaveLength(0);
+
+    const custom = createTestClient({ paymentScheme: fakeScheme() });
+    await expect(
+      custom.skr.codes.buy({ type: 'email', value: email, payer: contractPayer }),
+    ).resolves.toMatchObject({ quantity: 1 });
+  });
+
+  it('refuses an http: RPC server on pubnet, which the built-in scheme cannot use', async () => {
+    const server = new FakeServer();
+    const skr = new StellarKeyRecovery({
+      network: 'pubnet',
+      fetch: server.fetch,
+      allowHttp: true,
+      rpcUrl: 'http://localhost:8000/rpc',
+    });
+    await expect(skr.codes.buy({ type: 'email', value: email, payer })).rejects.toMatchObject({
+      name: 'ConfigurationError',
+      code: 'invalid_config',
+    });
+    expect(server.requests).toHaveLength(0);
+  });
+});
+
+describe('cancelling a purchase', () => {
+  it('stops building the payment as soon as the signal aborts', async () => {
+    const controller = new AbortController();
+    const { skr } = createTestClient({
+      paymentScheme: signingScheme(undefined, () => {
+        controller.abort();
+        return new Promise(() => {});
+      }),
+    });
+    const error = await skr.codes
+      .buy({ type: 'email', value: email, payer, signal: controller.signal })
+      .catch((e) => e);
+    expect(error).toBeInstanceOf(NetworkError);
+    expect(error).toMatchObject({ code: 'aborted' });
+  });
+
+  it('does not ask the payer to sign once cancelled', async () => {
+    const controller = new AbortController();
+    const wallet = recordingPayer(Keypair.random().publicKey());
+    const { server, skr } = createTestClient({
+      paymentScheme: signingScheme(undefined, async () => {
+        controller.abort();
+        await sleep(20);
+      }),
+    });
+    await expect(
+      skr.codes.buy({ type: 'email', value: email, payer: wallet, signal: controller.signal }),
+    ).rejects.toMatchObject({ code: 'aborted' });
+    await sleep(40);
+    expect(wallet.entries).toEqual([]);
+    expect(paidRequests(server)).toHaveLength(0);
+  });
+
+  it('keeps a signature that comes back after cancelling from the scheme', async () => {
+    const controller = new AbortController();
+    const wallet = recordingPayer(Keypair.random().publicKey(), {
+      onSign: () => controller.abort(),
+      delayMs: 20,
+    });
+    const received: string[] = [];
+    const { server, skr } = createTestClient({
+      paymentScheme: (guarded) => ({
+        scheme: 'exact',
+        async createPaymentPayload(x402Version, requirements) {
+          received.push(await signPayment(guarded, requirements));
+          return { x402Version, payload: { transaction: 'signed' } };
+        },
+      }),
+    });
+    await expect(
+      skr.codes.buy({ type: 'email', value: email, payer: wallet, signal: controller.signal }),
+    ).rejects.toMatchObject({ code: 'aborted' });
+    await sleep(40);
+    expect(wallet.entries).toHaveLength(1);
+    expect(received).toEqual([]);
+    expect(paidRequests(server)).toHaveLength(0);
+  });
+});
+
+describe('a payment whose outcome is unknown', () => {
+  /** A client whose paid request gets `answer` instead of reaching the server. */
+  function clientWherePaidRequest(answer: () => Promise<Response>) {
+    const server = new FakeServer();
+    const skr = new StellarKeyRecovery({
+      network: 'testnet',
+      paymentScheme: fakeScheme(),
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.headers.has('PAYMENT-SIGNATURE')) return answer();
+        return server.fetch(request);
+      },
+    });
+    return { server, skr };
+  }
+
+  it('reports a payment sent without an answer, with what was paid', async () => {
+    const { server, skr } = clientWherePaidRequest(() =>
+      Promise.reject(new TypeError('Network request failed')),
+    );
+    const error = await skr.codes.buy({ type: 'email', value: email, payer }).catch((e) => e);
+    expect(error).toBeInstanceOf(PaymentError);
+    expect(error).toMatchObject({
+      code: 'payment_unknown',
+      asset: 'XLM',
+      payment: {
+        asset: 'XLM',
+        amount: '0.4881527',
+        atomicAmount: '4881527',
+        payTo: server.serverKey.publicKey(),
+        payer: payer.address,
+        network: 'stellar:testnet',
+      },
+    });
+    expect(error.cause).toBeInstanceOf(NetworkError);
+  });
+
+  it('reports a server failure after the payment went out', async () => {
+    const { skr } = clientWherePaidRequest(async () =>
+      json(500, { error: 'internal error' }, { 'X-Trace-Id': 'f'.repeat(32) }),
+    );
+    await expect(skr.codes.buy({ type: 'email', value: email, payer })).rejects.toMatchObject({
+      name: 'PaymentError',
+      code: 'payment_unknown',
+      traceId: 'f'.repeat(32),
+    });
+  });
+
+  it('knows nothing was bought when the server says so, or the payment never went out', async () => {
+    const { skr } = clientWherePaidRequest(async () => json(503, { error: 'not now' }));
+    await expect(skr.codes.buy({ type: 'email', value: email, payer })).rejects.toMatchObject({
+      code: 'unavailable',
+    });
+
+    const offline = new StellarKeyRecovery({
+      network: 'testnet',
+      paymentScheme: fakeScheme(),
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        if (request.url.endsWith('/codes')) throw new TypeError('Network request failed');
+        return new FakeServer().fetch(request);
+      },
+    });
+    await expect(offline.codes.buy({ type: 'email', value: email, payer })).rejects.toBeInstanceOf(
+      NetworkError,
+    );
   });
 });

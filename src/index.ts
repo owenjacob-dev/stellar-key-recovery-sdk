@@ -31,6 +31,7 @@ export {
   RecoveryError,
   type RejectedPaymentOption,
   SecurityError,
+  type SentPayment,
   type Sep10FailureReason,
   type Sep45FailureReason,
   StellarKeyRecoveryError,

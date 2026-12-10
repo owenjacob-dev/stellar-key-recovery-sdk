@@ -155,6 +155,57 @@ describe('HttpClient', () => {
     );
   });
 
+  it('calls a custom fetch without itself as `this`, as a native fetch requires', async () => {
+    const receivers: unknown[] = [];
+    const http = new HttpClient({
+      fetch(this: unknown) {
+        receivers.push(this);
+        return Promise.resolve(json(200, {}));
+      },
+      timeoutMs: 1000,
+    });
+    await http.api({ method: 'GET', url: 'https://api.example.com' });
+    await http.fetch('https://api.example.com');
+    expect(receivers).toEqual([undefined, undefined]);
+  });
+
+  it('reads the body within the timeout', async () => {
+    const http = new HttpClient({
+      // A response whose body stalls, and fails when the request is aborted, as fetch's does.
+      fetch: async (_input, init) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"quantity":'));
+            init?.signal?.addEventListener('abort', () =>
+              controller.error(new DOMException('The operation was aborted.', 'AbortError')),
+            );
+          },
+        });
+        return new Response(body, { status: 200 });
+      },
+      timeoutMs: 50,
+    });
+    await expect(http.fetch('https://api.example.com/v1/auth/email/codes')).rejects.toMatchObject({
+      name: 'NetworkError',
+      code: 'timeout',
+    });
+  });
+
+  it('gives libraries a response with its body already read', async () => {
+    const answers = [
+      json(200, { ok: true }, { 'X-Trace-Id': 'abc' }),
+      new Response(null, { status: 204 }),
+    ];
+    const http = new HttpClient({
+      fetch: async () => answers.shift() as Response,
+      timeoutMs: 1000,
+    });
+    const response = await http.fetch('https://api.example.com');
+    expect(response.headers.get('X-Trace-Id')).toBe('abc');
+    expect(await response.json()).toEqual({ ok: true });
+    expect((await http.fetch('https://api.example.com')).status).toBe(204);
+  });
+
   it('explains a missing fetch', async () => {
     const original = globalThis.fetch;
     // @ts-expect-error simulating a platform without fetch

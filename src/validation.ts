@@ -62,6 +62,20 @@ export function normalizeCode(input: string): string {
   return value;
 }
 
+/**
+ * Describes a value for an error message without repeating it: a value
+ * passed in the wrong place may be a secret key, and error messages end up
+ * in logs and crash reports.
+ */
+export function describeValue(value: unknown): string {
+  if (typeof value !== 'string') return value === null ? 'null' : typeof value;
+  if (/^S[A-Z2-7]{55}$/.test(value.trim())) {
+    return 'what looks like a secret key (S...), not shown: pass the public key';
+  }
+  if (value === '') return 'an empty string';
+  return `a string of ${value.length} characters starting with ${JSON.stringify(value[0])}`;
+}
+
 /** Whether a value is a plain Stellar account (`G...`). */
 export function isAccountAddress(value: unknown): value is string {
   return typeof value === 'string' && StrKey.isValidEd25519PublicKey(value);
@@ -81,7 +95,7 @@ export function isMuxedAddress(value: unknown): value is string {
 export function assertAccountAddress(value: unknown, field: string): asserts value is string {
   if (!isAccountAddress(value)) {
     throw new ValidationError(
-      `${field} must be a Stellar account address (G...), got ${JSON.stringify(value)}`,
+      `${field} must be a Stellar account address (G...), got ${describeValue(value)}`,
       {
         code: 'invalid_address',
         field,
@@ -94,7 +108,7 @@ export function assertAccountAddress(value: unknown, field: string): asserts val
 export function assertContractAddress(value: unknown, field: string): asserts value is string {
   if (!isContractAddress(value)) {
     throw new ValidationError(
-      `${field} must be a contract account address (C...), got ${JSON.stringify(value)}`,
+      `${field} must be a contract account address (C...), got ${describeValue(value)}`,
       {
         code: 'invalid_address',
         field,
@@ -112,7 +126,7 @@ export function assertInteger(
 ): asserts value is number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
     throw new ValidationError(
-      `${field} must be an integer from ${min} to ${max}, got ${String(value)}`,
+      `${field} must be an integer from ${min} to ${max}, got ${typeof value === 'number' ? value : describeValue(value)}`,
       {
         code: `invalid_${field}`,
         field,

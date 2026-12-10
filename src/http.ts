@@ -32,6 +32,17 @@ export type SdkEvent =
       readonly url: string;
       readonly error: StellarKeyRecoveryError;
       readonly durationMs: number;
+    }
+  | {
+      /**
+       * The token store failed. The SDK carries on without it: a session it
+       * could not read means logging in again, and one it could not save is
+       * still returned, and kept in memory by the client, but lost when the
+       * app closes.
+       */
+      readonly type: 'token_store_error';
+      readonly operation: 'get' | 'set' | 'delete';
+      readonly error: unknown;
     };
 
 export interface HttpClientOptions {
@@ -82,14 +93,15 @@ export class HttpClient {
 
   /**
    * A `fetch` with the SDK's timeout, cancellation and events, for libraries
-   * that make their own requests (the x402 payment wrapper).
+   * that make their own requests (the x402 payment wrapper). The response's
+   * body is read before it returns, so the timeout and cancellation cover it too.
    */
   readonly fetch: FetchLike = (input, init) => {
     const method = (init?.method ?? requestOf(input)?.method ?? 'GET').toUpperCase();
     const url = urlOf(input);
     const signal = init?.signal ?? requestOf(input)?.signal ?? undefined;
     return this.run(method, url, signal, async (deadline) => {
-      const response = await this.callFetch(input, { ...init, signal: deadline });
+      const response = await bufferBody(await this.callFetch(input, { ...init, signal: deadline }));
       return { response, value: response };
     });
   };
@@ -148,7 +160,10 @@ export class HttpClient {
   }
 
   private async callFetch(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
-    if (this.fetchImpl) return this.fetchImpl(input, init);
+    // Called unbound: called as a method, a native fetch would get the client
+    // as `this` and fail in browsers ("Illegal invocation").
+    const fetchImpl = this.fetchImpl;
+    if (fetchImpl) return fetchImpl(input, init);
     if (typeof globalThis.fetch !== 'function') {
       throw new ConfigurationError(
         'No fetch implementation: this platform has no global fetch, so pass one as `fetch`',
@@ -217,7 +232,8 @@ export class HttpClient {
     }
   }
 
-  private emit(event: SdkEvent): void {
+  /** Reports an event to `onEvent`. Internal: for the SDK's own modules. */
+  emit(event: SdkEvent): void {
     if (!this.onEvent) return;
     try {
       this.onEvent(event);
@@ -282,6 +298,20 @@ function withQuery(url: string, query: HttpRequest['query']): string {
 function stripQuery(url: string): string {
   const index = url.search(/[?#]/);
   return index === -1 ? url : url.slice(0, index);
+}
+
+/** Reads a response's body into memory, and returns a response that holds it. */
+async function bufferBody(response: Response): Promise<Response> {
+  if (typeof Response === 'undefined') return response;
+  const text = await response.text();
+  const status = response.status;
+  // These statuses cannot carry a body.
+  const empty = status === 204 || status === 205 || status === 304;
+  return new Response(empty ? null : text, {
+    status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
 }
 
 function requestOf(input: RequestInfo | URL): Request | undefined {

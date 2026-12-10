@@ -1,7 +1,8 @@
 import { Networks } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
-import { resolveConfig } from '../../src/config.js';
+import { createContext, resolveConfig } from '../../src/config.js';
 import { ConfigurationError, StellarKeyRecovery } from '../../src/index.js';
+import { FakeServer } from './helpers/fake-server.js';
 
 describe('resolveConfig', () => {
   it('fills in the testnet preset', () => {
@@ -79,5 +80,33 @@ describe('resolveConfig', () => {
     const skr = new StellarKeyRecovery({ network: 'testnet' });
     expect(skr.config.network).toBe('testnet');
     expect(Object.isFrozen(skr.auth)).toBe(true);
+  });
+});
+
+describe('serverConfig', () => {
+  it("loads stellar.toml once, and one caller's abort fails no other", async () => {
+    const server = new FakeServer();
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = createContext({
+      network: 'testnet',
+      fetch: async (input, init) => {
+        await held;
+        return server.fetch(input, init);
+      },
+    });
+    const controller = new AbortController();
+    const first = ctx.serverConfig(controller.signal);
+    const second = ctx.serverConfig();
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: 'NetworkError', code: 'aborted' });
+    release();
+    await expect(second).resolves.toMatchObject({ signingKey: server.serverKey.publicKey() });
+    await expect(ctx.serverConfig()).resolves.toMatchObject({
+      signingKey: server.serverKey.publicKey(),
+    });
+    expect(server.requests).toHaveLength(1);
   });
 });

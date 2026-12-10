@@ -2,6 +2,7 @@ import { StrKey } from '@stellar/stellar-sdk';
 import type { SchemeNetworkClient } from '@x402/fetch';
 import { ConfigurationError } from './errors.js';
 import { type FetchLike, HttpClient, type SdkEvent } from './http.js';
+import { abortable } from './internal/abort.js';
 import { parseHttpUrl } from './internal/url.js';
 import { NETWORKS, type NetworkName, type X402Network } from './networks.js';
 import { MemoryTokenStore, type TokenStore } from './session.js';
@@ -76,7 +77,14 @@ export interface ClientDomainConfig {
   readonly signAuthEntry?: EntrySigner;
 }
 
-/** How to create the x402 scheme that builds payments: an advanced hook, mainly for tests. */
+/**
+ * How to create the x402 scheme that builds payments: an advanced hook, for
+ * tests and for payers the built-in scheme cannot sign for, such as contract
+ * accounts (`C...`). The payer it is given signs only the authorization of
+ * the transfer the SDK approved. Building the payment can be cancelled with
+ * the caller's signal, but is not timed: the SDK cannot tell how long the
+ * payer takes to sign.
+ */
 export type PaymentSchemeFactory = (
   payer: PaymentSigner,
   context: { readonly network: X402Network; readonly rpcUrl: string; readonly horizonUrl: string },
@@ -120,7 +128,10 @@ export interface StellarKeyRecoveryConfig {
   readonly onEvent?: (event: SdkEvent) => void;
   /** Allows `http:` URLs, for a server on your own machine. Never enable it in production. */
   readonly allowHttp?: boolean;
-  /** Creates the x402 scheme that builds payments. Leave it out to use `@x402/stellar`. */
+  /**
+   * Creates the x402 scheme that builds payments. Leave it out to use
+   * `@x402/stellar`'s, which pays from `G...` accounts.
+   */
   readonly paymentScheme?: PaymentSchemeFactory;
 }
 
@@ -285,13 +296,15 @@ export function createContext(config: StellarKeyRecoveryConfig): Context {
     tokens: config.tokenStore ?? new MemoryTokenStore(),
     serverConfig(signal) {
       if (pending === undefined) {
-        pending = loadServerConfig(http, resolved, signal);
+        // Loaded without any caller's signal, as every caller shares the
+        // load: a caller that cancels stops only its own wait.
+        pending = loadServerConfig(http, resolved, undefined);
         // Forget a failure, so that the next call tries again.
         pending.catch(() => {
           pending = undefined;
         });
       }
-      return pending;
+      return abortable(pending, signal, "Loading the server's stellar.toml");
     },
   };
 }

@@ -150,8 +150,10 @@ export class ValidationError extends StellarKeyRecoveryError {
  * A response failed one of the SDK's security checks, so the SDK stopped
  * rather than sign or send anything: a challenge not signed by the server's
  * key, a network passphrase other than the configured one, a signature that
- * does not verify, or a `stellar.toml` that does not match pinned values.
- * Treat it as a possible attack, not a transient failure.
+ * does not verify, a `stellar.toml` that does not match pinned values, or a
+ * payment authorization other than the transfer approved
+ * (`unexpected_authorization`). Treat it as a possible attack, not a
+ * transient failure.
  */
 export class SecurityError extends StellarKeyRecoveryError {
   override readonly name: string = 'SecurityError';
@@ -178,7 +180,29 @@ export type PaymentErrorCode =
   /** The payment could not be settled on the network; see `serverReason`. */
   | 'settlement_failed'
   /** Codes cannot be bought now (503); nothing was bought. Retry later. */
-  | 'unavailable';
+  | 'unavailable'
+  /**
+   * The payment was signed and sent, but its outcome is unknown: no answer
+   * came back (a timeout, a cancellation or a lost connection), or the
+   * server failed after receiving it. The codes may have been bought, so
+   * check the payer's account for the transfer in `payment` before paying again.
+   */
+  | 'payment_unknown';
+
+/** A payment the SDK signed and sent without learning whether it was settled. */
+export interface SentPayment {
+  /** `XLM` or `USDC`. */
+  readonly asset: string;
+  /** As a decimal amount of the asset. */
+  readonly amount: string;
+  /** In the asset's smallest unit. */
+  readonly atomicAmount: string;
+  /** The account it pays: the server's signing key. */
+  readonly payTo: string;
+  /** The account that pays. */
+  readonly payer: string;
+  readonly network: string;
+}
 
 /** An option the server offered that the SDK did not accept, and why. */
 export interface RejectedPaymentOption {
@@ -209,6 +233,8 @@ export class PaymentError extends StellarKeyRecoveryError {
   readonly asset: string | undefined;
   /** The options the server offered that the SDK did not accept. */
   readonly rejected: readonly RejectedPaymentOption[];
+  /** For `payment_unknown`: the payment that was sent. */
+  readonly payment: SentPayment | undefined;
 
   constructor(
     message: string,
@@ -217,6 +243,7 @@ export class PaymentError extends StellarKeyRecoveryError {
       serverReason?: string | undefined;
       asset?: string | undefined;
       rejected?: readonly RejectedPaymentOption[];
+      payment?: SentPayment | undefined;
       traceId?: string | undefined;
       cause?: unknown;
     },
@@ -229,6 +256,7 @@ export class PaymentError extends StellarKeyRecoveryError {
     this.serverReason = options.serverReason;
     this.asset = options.asset;
     this.rejected = options.rejected ?? [];
+    this.payment = options.payment;
   }
 }
 
