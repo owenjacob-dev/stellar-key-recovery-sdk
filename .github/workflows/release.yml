@@ -1,0 +1,148 @@
+# Publishes a release when a version tag is pushed: see "Releasing" in
+# CONTRIBUTING.md. Run by hand, it is a dry run: it checks and packs the
+# version in package.json, and publishes nothing.
+#
+# It checks and packs the package in one job, and publishes that tarball from
+# another, which installs and runs nothing else: only that job can get an
+# npm token. Caches are never used, so nothing another workflow saved can
+# reach a release.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Check and pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+      version: ${{ steps.pack.outputs.version }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The whole history, to check that the tag is on main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the tag and the changelog
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          mkdir release
+          if [ "$DRY_RUN" = true ]; then
+            version="$(node -p 'require("./package.json").version')"
+            node scripts/check-release.mjs --dry-run "v$version" > release/notes.md
+          else
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::$GITHUB_REF_NAME is not on main"
+              exit 1
+            fi
+            node scripts/check-release.mjs "$GITHUB_REF_NAME" > release/notes.md
+          fi
+      - run: npm ci
+      - run: npm run check
+      - name: Pack
+        id: pack
+        run: |
+          name="$(node -p 'require("./package.json").name')"
+          version="$(node -p 'require("./package.json").version')"
+          tarball="$(npm pack --pack-destination release --silent)"
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "tarball=$tarball"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## $name@$version"
+            echo
+            cat release/notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          # Re-running every job packs again, in the same workflow run.
+          overwrite: true
+
+  publish:
+    name: Publish to npm
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # npm's trusted publisher for the package names this workflow and environment.
+    environment: npm
+    # npm's trusted publishing trades this job's OIDC token for a short-lived
+    # npm token, and signs provenance with it: no npm token is stored anywhere.
+    permissions:
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Publish
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          # A version already on npm, from a re-run or published by hand, is
+          # left as it is.
+          if [ "$(npm view "$NAME@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "::notice::npm already has $NAME@$VERSION"
+            exit 0
+          fi
+          args=(--provenance)
+          # A prerelease goes to the next dist-tag, and leaves latest alone.
+          case "$VERSION" in *-*) args+=(--tag next) ;; esac
+          # "./" makes it a path: npm reads "release/<file>" as a GitHub repository.
+          npm publish "./release/$TARBALL" "${args[@]}"
+
+  github-release:
+    name: Create the GitHub release
+    needs: [build, publish]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # creates the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::notice::The release $GITHUB_REF_NAME already exists"
+            exit 0
+          fi
+          args=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file release/notes.md)
+          case "$VERSION" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
