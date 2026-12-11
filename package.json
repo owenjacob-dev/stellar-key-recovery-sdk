@@ -1,6 +1,6 @@
 {
   "name": "stellar-key-recovery-sdk",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "TypeScript SDK for wallets integrating Stellar Key Recovery: SEP-30 account recovery with SEP-10 and SEP-45 login, phone and email verification, and x402 payments for codes.",
   "keywords": [
     "stellar",
