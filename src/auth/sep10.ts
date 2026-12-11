@@ -44,6 +44,11 @@ interface ChallengeResponse {
  * when it has a `client_domain` operation for that domain's account; a
  * server that does not verify the domain leaves the operation out, and its
  * token then has no `client_domain` claim.
+ *
+ * The SDK does not send the `Authorization` header that SEP-10 lets a server
+ * require on challenge requests. That header is a JWT signed with the
+ * account's or the client domain's raw key, which a SEP-43 `signTransaction`
+ * cannot produce, and Stellar Key Recovery does not ask for one.
  */
 export async function loginWithSep10(ctx: Context, options: Sep10LoginOptions): Promise<Session> {
   return (await sep10Login(ctx, options)).session;

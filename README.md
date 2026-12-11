@@ -108,20 +108,20 @@ Signatures are collected only until they reach the threshold, because the networ
 
 Only `network` is required.
 
-| Option                            | Default                                   |                                                                                                                                                                        |
-| --------------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `network`                         | —                                         | `'testnet'` or `'pubnet'`                                                                                                                                              |
-| `rpcUrl`                          | SDF's on testnet; none on pubnet          | Stellar RPC server used to build x402 payments. **Required on pubnet to buy codes.** See [RPC providers](https://developers.stellar.org/docs/data/apis/rpc/providers). |
-| `horizonUrl`                      | SDF's Horizon for the network             | Horizon server used to load accounts and submit transactions                                                                                                           |
-| `payments`                        | see [Paying for codes](#paying-for-codes) | `preferredAssets`, `maxPricePerCode`, `confirm`, `fallbackToOtherAssets`                                                                                               |
-| `tokenStore`                      | in memory                                 | where sessions are kept, see [Sessions](#sessions)                                                                                                                     |
-| `fetch`                           | the platform's                            | your own `fetch`, for proxies, retries, certificate pinning or tests. `@x402/stellar` makes its own requests to the RPC server and Horizon while it builds a payment.  |
-| `timeoutMs`                       | `30000`                                   | per request, body included, and per stage of building a payment                                                                                                        |
-| `onEvent`                         | —                                         | receives request, response and `token_store_error` events, for logging and metrics. Events never carry headers, bodies, tokens or query strings.                       |
-| `signingKey`, `webAuthContractId` | from `stellar.toml`                       | Pin the server's keys. A `stellar.toml` that disagrees is refused, and pinning both skips loading it.                                                                  |
-| `clientDomain`                    | —                                         | verify your wallet's domain in logins (SEP-10/SEP-45 `client_domain`)                                                                                                  |
-| `apiUrl`, `homeDomain`            | the network's deployment                  | for staging deployments                                                                                                                                                |
-| `allowHttp`                       | `false`                                   | allows `http:` URLs for a server on your machine; never in production                                                                                                  |
+| Option                            | Default                                   |                                                                                                                                                                                                                          |
+| --------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `network`                         | —                                         | `'testnet'` or `'pubnet'`                                                                                                                                                                                                |
+| `rpcUrl`                          | SDF's on testnet; none on pubnet          | Stellar RPC server, used to build x402 payments and to check SEP-45 logins. **Required on pubnet to buy codes or log in with SEP-45.** See [RPC providers](https://developers.stellar.org/docs/data/apis/rpc/providers). |
+| `horizonUrl`                      | SDF's Horizon for the network             | Horizon server used to load accounts and submit transactions                                                                                                                                                             |
+| `payments`                        | see [Paying for codes](#paying-for-codes) | `preferredAssets`, `maxPricePerCode`, `confirm`, `fallbackToOtherAssets`                                                                                                                                                 |
+| `tokenStore`                      | in memory                                 | where sessions are kept, see [Sessions](#sessions)                                                                                                                                                                       |
+| `fetch`                           | the platform's                            | your own `fetch`, for proxies, retries, certificate pinning or tests. `@x402/stellar` makes its own requests to the RPC server and Horizon while it builds a payment.                                                    |
+| `timeoutMs`                       | `30000`                                   | per request, body included, and per stage of building a payment                                                                                                                                                          |
+| `onEvent`                         | —                                         | receives request, response and `token_store_error` events, for logging and metrics. Events never carry headers, bodies, tokens or query strings.                                                                         |
+| `signingKey`, `webAuthContractId` | from `stellar.toml`                       | Pin the server's keys. A `stellar.toml` that disagrees is refused, and pinning both skips loading it.                                                                                                                    |
+| `clientDomain`                    | —                                         | your wallet's domain, for logins to verify (SEP-10/SEP-45 `client_domain`): see [Client domain](#client-domain)                                                                                                          |
+| `apiUrl`, `homeDomain`            | the network's deployment                  | for staging deployments                                                                                                                                                                                                  |
+| `allowHttp`                       | `false`                                   | allows `http:` URLs for a server on your machine; never in production                                                                                                                                                    |
 
 |             | testnet                                        | pubnet                                 |
 | ----------- | ---------------------------------------------- | -------------------------------------- |
@@ -131,6 +131,25 @@ Only `network` is required.
 | RPC         | `https://soroban-testnet.stellar.org`          | yours (`rpcUrl`)                       |
 
 The presets are exported as `NETWORKS`.
+
+### Client domain
+
+With `clientDomain`, logins ask the server to verify your wallet's domain, as SEP-10 and SEP-45 define with `client_domain`:
+
+```ts
+const skr = new StellarKeyRecovery({
+  network: 'testnet',
+  clientDomain: {
+    domain: 'wallet.example.com',
+    signTransaction, // signs SEP-10 challenges as the domain's account
+    signAuthEntry, // signs SEP-45 entries as the domain's account
+  },
+});
+```
+
+The domain's account is the `SIGNING_KEY` in `https://wallet.example.com/.well-known/stellar.toml`. The SDK loads it once, which in a browser needs that file to allow cross-origin reads, or you pin it as `signingKey`. Keep the domain's secret key on your server, and have the signers ask it to sign.
+
+A challenge that verifies the domain must name that domain and its account, and only such a challenge is signed with the domain's key. SEP-10 and SEP-45 let a server ignore a domain it doesn't verify. The challenge then leaves the domain out, nothing is signed for it, and the token has no `client_domain` claim.
 
 ## Signers
 
@@ -211,16 +230,19 @@ When the API refuses a stored session (a 401), the SDK forgets it, so the next l
 
 Everything the SDK throws is a `StellarKeyRecoveryError`, with a stable `code` and, when there was an API response, its `traceId`. Quote the `traceId` when reporting a problem.
 
-| Class                | When                                                                                                                                                                                                                                                 |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ApiError`           | The API answered with an error. `status`, `serverMessage`, and for a refused SEP-10/SEP-45 challenge, `reason` (such as `threshold_not_met`).                                                                                                        |
-| `NetworkError`       | The request did not complete: `network_error`, `timeout`, `aborted`                                                                                                                                                                                  |
-| `ValidationError`    | The SDK refused the input before sending anything, such as a malformed phone number or an identity without a verification token. `field` says which.                                                                                                 |
-| `SecurityError`      | A response failed a security check, for example a challenge not signed by the server key, a wrong network, a signature that does not verify, a wallet that changed a transaction, or a payer asked to sign something other than the payment approved |
-| `PaymentError`       | Buying codes failed. With `payment_unknown`, the payment went out but its outcome is unknown: see [Paying for codes](#paying-for-codes)                                                                                                              |
-| `HorizonError`       | Horizon refused a request or transaction. `resultCodes` holds codes such as `tx_bad_auth`.                                                                                                                                                           |
-| `RecoveryError`      | An account can't be recovered as asked: `no_identity`, `no_access`, `server_not_signer`, `session_expired`                                                                                                                                           |
-| `ConfigurationError` | The SDK isn't configured for the request, such as buying codes on pubnet without `rpcUrl`                                                                                                                                                            |
+| Class                | When                                                                                                                                                                                                                                                                                                       |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ApiError`           | The API answered with an error. `status`, `serverMessage`, and for a refused SEP-10/SEP-45 challenge, `reason` (such as `threshold_not_met`).                                                                                                                                                              |
+| `NetworkError`       | The request did not complete: `network_error`, `timeout`, `aborted`                                                                                                                                                                                                                                        |
+| `ValidationError`    | The SDK refused the input before sending anything, such as a malformed phone number or an identity without a verification token. `field` says which.                                                                                                                                                       |
+| `SecurityError`      | A response failed a security check, for example a challenge not signed by the server key, a wrong network, a signature that does not verify, a wallet that changed a transaction, a SEP-45 call that would change more than its nonces, or a payer asked to sign something other than the payment approved |
+| `PaymentError`       | Buying codes failed. With `payment_unknown`, the payment went out but its outcome is unknown: see [Paying for codes](#paying-for-codes)                                                                                                                                                                    |
+| `HorizonError`       | Horizon refused a request or transaction. `resultCodes` holds codes such as `tx_bad_auth`.                                                                                                                                                                                                                 |
+| `RpcError`           | Stellar RPC refused a request, or gave an answer the SDK can't read, while the SDK checked a SEP-45 login. `status` holds the HTTP status.                                                                                                                                                                 |
+| `RecoveryError`      | An account can't be recovered as asked: `no_identity`, `no_access`, `server_not_signer`, `session_expired`                                                                                                                                                                                                 |
+| `ConfigurationError` | The SDK isn't configured for the request, such as buying codes or logging in with SEP-45 on pubnet without `rpcUrl`                                                                                                                                                                                        |
+
+A SEP-45 login whose call fails in simulation throws a `StellarKeyRecoveryError` with code `authorization_failed`, before anything is sent. Usually the contract account doesn't exist on the network, or its `__check_auth` refused the signature.
 
 An `ApiError` with code `unavailable` (a 503) from `verifyCode` means the code wasn't checked, for example because the server was busy. Try the same code again shortly, rather than asking for a new one.
 
@@ -238,7 +260,7 @@ The flows are built on namespaces you can use directly:
 
 ## Platforms
 
-- **Browsers.** Allow these in your Content Security Policy's `connect-src`: the API, the home domain (for `stellar.toml`), Horizon, and, for payments, your RPC server.
+- **Browsers.** Allow these in your Content Security Policy's `connect-src`: the API, the home domain (for `stellar.toml`), Horizon, your RPC server for payments and SEP-45 logins, and your client domain (for its `stellar.toml`) unless you pin its `signingKey`.
 - **React Native and Expo.** Use React Native 0.79 or later (Expo SDK 53 or later). Its Metro resolves package `exports`, which `@x402/fetch` and `@x402/stellar` need. On older versions, set `resolver.unstable_enablePackageExports = true` in `metro.config.js`. Follow `@stellar/stellar-sdk`'s [React Native notes](https://github.com/stellar/js-stellar-sdk#usage-with-react-native): import a `crypto.getRandomValues()` polyfill such as `react-native-get-random-values` before any SDK code, so you can generate keys. The SDK needs `fetch`, `AbortController`, `atob`, `TextEncoder` and `TextDecoder`. `@stellar/stellar-sdk` creates a `TextEncoder` and a `TextDecoder` as soon as it is imported. If your runtime lacks them (Hermes has long had no `TextDecoder`), load a polyfill such as `@bacons/text-decoder` before you import the SDK. Buying codes also uses `@stellar/stellar-sdk`'s RPC client, which reads `URL.protocol`, and React Native's built-in `URL` throws from most getters, so add `react-native-url-polyfill/auto`. Expo documents its own [URL](https://docs.expo.dev/versions/latest/sdk/url) and [encoding](https://docs.expo.dev/versions/latest/sdk/encoding) support.
 - **Node** 22.12 or later, as ESM or CommonJS.
 
@@ -247,13 +269,22 @@ The flows are built on namespaces you can use directly:
 The SDK verifies before it signs or sends:
 
 - The server's `stellar.toml` must be on the configured network. Its signing key can be pinned.
-- A SEP-10 challenge must be signed by the server key, for the right home and web auth domains, and unexecutable (via `readChallengeTx`). The wallet must sign exactly that transaction.
-- Every SEP-45 entry must authorize only `web_auth_verify` on the server's web auth contract, with no sub-invocations and identical arguments. The server entry must carry a valid signature from the server key. Only your entries are signed, each until the expiration the server issued.
+- A SEP-10 challenge must be signed by the server key, for the right home and web auth domains, and unexecutable (via `readChallengeTx`). A `client_domain` operation must be for your domain's account, name your domain, and appear only if you asked for one. The wallet must sign exactly that transaction.
+- Every SEP-45 entry must authorize only `web_auth_verify` on the server's web auth contract, with no sub-invocations and identical arguments, for the right account, domains and keys. The server entry must carry a valid signature from the server key. Only your entries are signed, each until the expiration the server issued, which must be at most 360 ledgers (about 30 minutes) after the latest.
+- Before signed SEP-45 entries are sent, the call they authorize is simulated through Stellar RPC. It must succeed, and change nothing but the entries' nonces, and the web auth contract's instance if the call restores it from the archive.
 - A server signature must verify against the transaction hash for the configured network before it is attached.
 - x402 payments must go to the server's signing key, on the right network, in XLM or USDC, within your price limit. The payer signs only the authorization of that transfer, decoded and checked first.
 - Adding or removing signers is analysed first, and refused if it would lock the owner out.
 
 Your wallet is still responsible for generating and storing keys, protecting session tokens, and choosing a recovery policy that fits your users. See [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## What the SDK leaves out
+
+The SDK implements the client side of SEP-10, SEP-30 and SEP-45, except for three optional parts that Stellar Key Recovery doesn't use:
+
+- **SEP-10's `Authorization` header** on challenge requests, which a server may require. It is a JWT signed with the account's or the client domain's raw key, which a SEP-43 `signTransaction` can't produce, so the SDK never sends one.
+- **SEP-30's `after` cursor** for paging `GET /accounts`. `skr.accounts.list()` makes one request, and Stellar Key Recovery answers with every account at once.
+- **SEP-30 key rotation.** A registration lists the server's keys newest first, and SEP-30 asks clients to replace an old key on the account with the newest. `addServerSigner` adds the newest key but doesn't remove older ones, and the signer analysis counts a key it isn't told about as one of the account's own. Remove an old key with `skr.stellar.buildRemoveSignersTransaction`, and list it in `otherRecoverySigners` until then. Stellar Key Recovery doesn't rotate its keys.
 
 ## Development
 

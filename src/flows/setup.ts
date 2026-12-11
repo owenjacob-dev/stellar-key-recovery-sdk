@@ -69,7 +69,11 @@ export interface AddServerSignerOptions extends TransactionOptions {
   readonly masterWeight?: number;
   /** New thresholds. Default: unchanged. */
   readonly thresholds?: Partial<Thresholds>;
-  /** Keys of other recovery servers already among the account's signers. */
+  /**
+   * Keys of other recovery servers already among the account's signers, and
+   * older keys of this one after a key rotation. Any signer not listed counts
+   * as one of the account's own keys.
+   */
   readonly otherRecoverySigners?: readonly string[];
   /** Build the transaction even if the owner would be locked out, or recovery could never succeed. */
   readonly allowUnsafe?: boolean;

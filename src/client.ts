@@ -60,9 +60,18 @@ import { normalizeEmail, normalizePhoneNumber } from './validation.js';
 
 /** Logging in: SEP-10, SEP-45 and one-time codes. */
 export interface AuthApi {
-  /** Logs in as a Stellar account (`G...`) with SEP-10. */
+  /**
+   * Logs in as a Stellar account (`G...`) with SEP-10. The challenge is
+   * checked before anything signs it, and the client domain's key signs only
+   * a challenge that asks for it.
+   */
   loginWithSep10(options: Sep10LoginOptions): Promise<Session>;
-  /** Logs in as a contract account (`C...`) with SEP-45. */
+  /**
+   * Logs in as a contract account (`C...`) with SEP-45. The entries are
+   * checked before anything signs them, and the call they authorize is
+   * simulated through Stellar RPC before they are sent: on pubnet, pass
+   * `rpcUrl`.
+   */
   loginWithSep45(options: Sep45LoginOptions): Promise<Session>;
   /** Sends a one-time code to a phone number or email address with a prepaid code. */
   requestCode(options: RequestCodeOptions): Promise<string>;
@@ -92,7 +101,11 @@ export interface AccountsApi {
   get(request: OwnerRequest): Promise<RegisteredAccount>;
   /** Deletes an account's registration and signing key. Needs the account's SEP-10 session. */
   delete(request: OwnerRequest): Promise<RegisteredAccount>;
-  /** Lists the accounts a session gives access to. */
+  /**
+   * Lists the accounts a session gives access to, in one request: the SDK
+   * does not page with SEP-30's `after`, as Stellar Key Recovery answers with
+   * every account at once.
+   */
   list(request: {
     readonly session: SessionLike;
     readonly signal?: AbortSignal;

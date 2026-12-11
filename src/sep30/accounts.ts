@@ -65,9 +65,17 @@ export interface RegisteredAccount {
     readonly authenticated: boolean;
   }[];
   /**
-   * The server's signing keys for this account, created for it alone. Add
-   * them as signers of the account on the network: until then, the server's
-   * signatures cannot recover it.
+   * The server's signing keys for this account, created for it alone, newest
+   * first. Add the newest as a signer of the account on the network: until
+   * then, the server's signatures cannot recover it.
+   *
+   * SEP-30 lets a server rotate keys, listing the new one first, and asks
+   * clients to replace the old key on the account with it. The SDK does not
+   * do that for you: `addServerSigner` adds the newest key but leaves older
+   * ones on the account, and the signer analysis counts a key it is not told
+   * about as one of the account's own. Remove an old key with
+   * `skr.stellar.buildRemoveSignersTransaction`, and until then list it in
+   * `otherRecoverySigners`. Stellar Key Recovery does not rotate keys.
    */
   readonly signers: readonly { readonly key: string }[];
 }
@@ -186,6 +194,9 @@ export async function deleteAccount(
  * Lists every account a session gives access to: for an owner's session,
  * their own account; for an identity's session (a phone number, an email, or
  * a `stellar_address`), every account that lists it.
+ *
+ * It makes one request, without SEP-30's `after` cursor: Stellar Key
+ * Recovery answers with every account at once, without pages.
  */
 export async function listAccounts(
   ctx: Context,
