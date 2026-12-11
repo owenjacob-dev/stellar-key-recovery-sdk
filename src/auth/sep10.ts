@@ -21,7 +21,10 @@ export interface Sep10LoginOptions {
    * with its own key. Pass several signers for a multisig account.
    */
   readonly signer: TransactionSigner | readonly TransactionSigner[];
-  /** An ID memo, to log in as a sub-account of a `G...` account. */
+  /**
+   * An ID memo, to log in as a sub-account of a `G...` account: a whole
+   * number from 0 to 18446744073709551615, without leading zeros.
+   */
   readonly memo?: string;
   /** Reuse a stored session that is still valid instead of signing a new challenge. Default: `true`. */
   readonly reuse?: boolean;
@@ -61,11 +64,14 @@ export async function sep10Login(
       },
     );
   }
-  if (memo !== undefined && (!/^\d{1,20}$/.test(memo) || isMuxedAddress(account))) {
-    throw new ValidationError('memo must be an ID memo (digits), and only with a G... account', {
-      code: 'invalid_memo',
-      field: 'memo',
-    });
+  if (memo !== undefined && (!isIdMemo(memo) || isMuxedAddress(account))) {
+    throw new ValidationError(
+      `memo must be an ID memo, a whole number from 0 to ${MAX_ID_MEMO} without leading zeros, and only with a G... account`,
+      {
+        code: 'invalid_memo',
+        field: 'memo',
+      },
+    );
   }
 
   const subject = memo === undefined ? account : `${account}:${memo}`;
@@ -170,6 +176,20 @@ export async function sep10Login(
   const session = sessionFromToken(token, 'sep10', subject);
   await storeSession(ctx, session);
   return { session, reused: false };
+}
+
+/** The largest ID memo: the largest unsigned 64-bit integer. */
+const MAX_ID_MEMO = '18446744073709551615';
+
+/**
+ * Whether a memo is an ID memo written as a challenge carries it: an unsigned
+ * 64-bit integer in decimal, without leading zeros (or the server's challenge
+ * would carry another spelling of it, and fail the SDK's check).
+ */
+function isIdMemo(memo: string): boolean {
+  return (
+    /^(0|[1-9]\d{0,19})$/.test(memo) && (memo.length < MAX_ID_MEMO.length || memo <= MAX_ID_MEMO)
+  );
 }
 
 /**

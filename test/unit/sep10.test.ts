@@ -221,6 +221,39 @@ describe('loginWithSep10', () => {
     ).rejects.toMatchObject({ code: 'invalid_memo' });
   });
 
+  it.each([
+    '007',
+    '00',
+    '',
+    ' 1',
+    '-1',
+    '1.5',
+    '1e3',
+    '18446744073709551616',
+    '99999999999999999999',
+    '123456789012345678901',
+  ])(
+    'refuses the memo %j, which is not a canonical ID memo, before asking for a challenge',
+    async (memo) => {
+      const { server, skr } = createTestClient();
+      const owner = Keypair.random();
+      await expect(
+        skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner, memo }),
+      ).rejects.toMatchObject({ name: 'ValidationError', code: 'invalid_memo', field: 'memo' });
+      expect(server.requests).toHaveLength(0);
+    },
+  );
+
+  it.each(['0', '7', '18446744073709551615'])('logs in with the ID memo %s', async (memo) => {
+    const { server, skr } = createTestClient();
+    const owner = Keypair.random();
+    await expect(
+      skr.auth.loginWithSep10({ account: owner.publicKey(), signer: owner, memo }),
+    ).resolves.toMatchObject({ kind: 'sep10', subject: `${owner.publicKey()}:${memo}` });
+    const challenge = server.requestsTo('GET', '/v1/auth/sep10')[0];
+    expect(new URL(challenge?.url ?? '').searchParams.get('memo')).toBe(memo);
+  });
+
   it('surfaces the reason the server refused the challenge', async () => {
     const { server, skr } = createTestClient();
     server.overrides.set('POST /v1/auth/sep10', () =>
