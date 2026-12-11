@@ -1,7 +1,8 @@
 // An in-memory Stellar Key Recovery deployment, with real keys and real
-// SEP-10 and SEP-45 challenges, a SEP-30 registry, x402 402 responses, and a
-// tiny Horizon that applies set_options operations. It serves a `fetch`, so
-// the SDK is tested through its real HTTP layer.
+// SEP-10 and SEP-45 challenges, a SEP-30 registry, x402 402 responses, a
+// tiny Horizon that applies set_options operations, and a tiny Stellar RPC
+// that simulates SEP-45 calls. It serves a `fetch`, so the SDK is tested
+// through its real HTTP layer.
 
 import {
   Address,
@@ -12,6 +13,7 @@ import {
   Keypair,
   Networks,
   nativeToScVal,
+  SorobanDataBuilder,
   StrKey,
   type Transaction,
   TransactionBuilder,
@@ -22,6 +24,7 @@ import {
 export const API_URL = 'https://testnet-api.stellar-key-recovery.com';
 export const HOME_DOMAIN = 'testnet.stellar-key-recovery.com';
 export const HORIZON_URL = 'https://horizon-testnet.stellar.org';
+export const RPC_URL = 'https://soroban-testnet.stellar.org';
 export const PASSPHRASE = Networks.TESTNET;
 export const XLM = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 export const USDC = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
@@ -76,10 +79,19 @@ export class FakeServer {
   payment: PaymentBehaviour = { outcome: 'success' };
   /** Contract accounts' signers for SEP-45: the key whose Ed25519 signature `__check_auth` accepts. */
   readonly contractSigners = new Map<string, string>();
+  /** Client domains the server verifies, with their `SIGNING_KEY`. It ignores any other. */
+  readonly verifiedClientDomains = new Map<string, string>();
+  /** Other domains' `stellar.toml`, by domain, such as a wallet's for its client domain. */
+  readonly stellarTomls = new Map<string, string>();
+  /** How SEP-45 simulations go: an error to answer with, or entries the call also writes. */
+  simulation: { error?: string; extraWrites?: xdr.LedgerKey[] } = {};
+  /** How many ledgers after the latest the SEP-45 entries the client signs expire. */
+  sep45ExpirationLedgers = 60;
   tomlOverride: string | undefined;
   private readonly challenges = new Map<string, string>();
   private readonly sep45Challenges = new Map<string, string[]>();
-  private ledgerSequence = 1000;
+  /** The latest ledger. */
+  ledgerSequence = 1000;
 
   readonly fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
@@ -123,7 +135,13 @@ export class FakeServer {
         headers: { 'Content-Type': 'text/plain' },
       });
     }
+    if (url.pathname === '/.well-known/stellar.toml' && this.stellarTomls.has(url.host)) {
+      return new Response(this.stellarTomls.get(url.host), {
+        headers: { 'Content-Type': 'text/plain' },
+      });
+    }
     if (url.origin === HORIZON_URL) return this.horizon(request, url);
+    if (url.origin === RPC_URL && request.method === 'POST') return this.rpc(request);
     if (url.origin !== API_URL) return json(404, { error: 'not found' });
 
     const path = url.pathname;
@@ -161,6 +179,10 @@ export class FakeServer {
   private sep10Challenge(url: URL): Response {
     const account = url.searchParams.get('account') ?? '';
     const memo = url.searchParams.get('memo');
+    // A client domain the server does not verify is ignored, as SEP-10 allows.
+    const clientDomain = url.searchParams.get('client_domain');
+    const clientDomainKey =
+      clientDomain === null ? undefined : this.verifiedClientDomains.get(clientDomain);
     const challenge = WebAuth.buildChallengeTx(
       this.serverKey,
       account,
@@ -169,6 +191,8 @@ export class FakeServer {
       PASSPHRASE,
       API_HOST,
       memo,
+      clientDomainKey === undefined ? null : clientDomain,
+      clientDomainKey ?? null,
     );
     const tx = TransactionBuilder.fromXdr(challenge, PASSPHRASE) as Transaction;
     this.challenges.set(hex(tx.hash()), account);
@@ -213,33 +237,35 @@ export class FakeServer {
   private async sep45Challenge(url: URL): Promise<Response> {
     const account = url.searchParams.get('account') ?? '';
     const homeDomain = url.searchParams.get('home_domain') ?? '';
-    const args = nativeToScVal(
-      {
-        account,
-        home_domain: homeDomain,
-        nonce: hex(randomBytes(8)),
-        web_auth_domain: API_HOST,
-        web_auth_domain_account: this.serverKey.publicKey(),
-      },
-      {
-        type: {
-          account: ['symbol', 'string'],
-          home_domain: ['symbol', 'string'],
-          nonce: ['symbol', 'string'],
-          web_auth_domain: ['symbol', 'string'],
-          web_auth_domain_account: ['symbol', 'string'],
-        },
-      },
-    );
-    const expiration = this.ledgerSequence + 60;
+    // A client domain the server does not verify is ignored, as SEP-45 allows.
+    const clientDomain = url.searchParams.get('client_domain');
+    const clientDomainKey =
+      clientDomain === null ? undefined : this.verifiedClientDomains.get(clientDomain);
+    const values: Record<string, string> = {
+      account,
+      ...(clientDomainKey !== undefined && {
+        client_domain: clientDomain as string,
+        client_domain_account: clientDomainKey,
+      }),
+      home_domain: homeDomain,
+      nonce: hex(randomBytes(8)),
+      web_auth_domain: API_HOST,
+      web_auth_domain_account: this.serverKey.publicKey(),
+    };
+    const args = nativeToScVal(values, {
+      type: Object.fromEntries(Object.keys(values).map((name) => [name, ['symbol', 'string']])),
+    });
+    const expiration = this.ledgerSequence + this.sep45ExpirationLedgers;
     const server = await authorizeEntry(
       authEntry(this.webAuthContract, args, this.serverKey.publicKey(), 1n, expiration),
       this.serverKey,
       expiration,
       PASSPHRASE,
     );
-    const client = authEntry(this.webAuthContract, args, account, 2n, expiration);
-    const entries = [server, client];
+    const entries = [server, authEntry(this.webAuthContract, args, account, 2n, expiration)];
+    if (clientDomainKey !== undefined) {
+      entries.push(authEntry(this.webAuthContract, args, clientDomainKey, 3n, expiration));
+    }
     this.sep45Challenges.set(
       account,
       entries.map((e) => e.toXdr('base64')),
@@ -253,55 +279,122 @@ export class FakeServer {
   private sep45Verify(request: RecordedRequest): Response {
     const { authorization_entries } = JSON.parse(request.body) as { authorization_entries: string };
     const entries = xdr.decodeArray(xdr.SorobanAuthorizationEntry, authorization_entries, 'base64');
+    const toCheck: { address: string; entry: xdr.SorobanAuthorizationEntry }[] = [];
+    let client: string | undefined;
     for (const entry of entries) {
       if (entry.credentials.type !== 'sorobanCredentialsAddress')
         return json(400, { error: 'bad entry', reason: 'invalid_challenge' });
+      const address = Address.fromScAddress(entry.credentials.address.address).toString();
+      if (address === this.serverKey.publicKey()) continue;
+      if (StrKey.isValidContract(address)) client = address;
+      toCheck.push({ address, entry });
+    }
+    if (client === undefined)
+      return json(400, { error: 'no client entry', reason: 'invalid_challenge' });
+    const issued = this.sep45Challenges.get(client);
+    if (issued === undefined)
+      return json(400, { error: 'challenge not found', reason: 'challenge_not_found' });
+    // Every entry but the server's must come back signed, and unchanged apart
+    // from its signature.
+    if (toCheck.length !== issued.length - 1)
+      return json(400, { error: 'changed', reason: 'challenge_mismatch' });
+    for (const { address, entry } of toCheck) {
+      if (!issued.includes(withoutSignature(entry).toXdr('base64')))
+        return json(400, { error: 'changed', reason: 'challenge_mismatch' });
+      if (!entrySignedBy(entry, this.entrySignerOf(address)))
+        return json(400, { error: 'authorization failed', reason: 'authorization_failed' });
+    }
+    this.sep45Challenges.delete(client);
+    return json(200, { token: makeToken(client) });
+  }
+
+  /** The key whose signature authorizes for an address: a contract account's signer, or an account's own key. */
+  private entrySignerOf(address: string): string | undefined {
+    return StrKey.isValidContract(address) ? this.contractSigners.get(address) : address;
+  }
+
+  // --- Stellar RPC ---
+
+  private rpc(request: RecordedRequest): Response {
+    const { id, method, params } = JSON.parse(request.body) as {
+      id: unknown;
+      method: string;
+      params?: { transaction?: string };
+    };
+    if (method === 'getLatestLedger') {
+      return json(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { id: hex(randomBytes(32)), protocolVersion: 23, sequence: this.ledgerSequence },
+      });
+    }
+    if (method === 'simulateTransaction') {
+      return json(200, {
+        jsonrpc: '2.0',
+        id,
+        result: { latestLedger: this.ledgerSequence, ...this.simulate(params?.transaction ?? '') },
+      });
+    }
+    return json(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } });
+  }
+
+  /**
+   * Simulates a contract call as the host does in enforcing mode: each entry
+   * must authorize this very call, unexpired and validly signed. The call
+   * writes the entries' nonces, and whatever `simulation.extraWrites` adds.
+   */
+  private simulate(envelope: string): { error: string } | { transactionData: string } {
+    if (this.simulation.error !== undefined) return { error: this.simulation.error };
+    const tx = TransactionBuilder.fromXdr(envelope, PASSPHRASE) as Transaction;
+    const op = tx.operations[0];
+    if (
+      tx.operations.length !== 1 ||
+      op?.type !== 'invokeHostFunction' ||
+      op.func.type !== 'hostFunctionTypeInvokeContract'
+    ) {
+      return { error: 'HostError: not a single contract call' };
+    }
+    const call = op.func.invokeContract.toXdr('base64');
+    const readWrite: xdr.LedgerKey[] = [];
+    for (const entry of op.auth ?? []) {
+      const fn = entry.rootInvocation.function;
+      if (
+        entry.credentials.type !== 'sorobanCredentialsAddress' ||
+        fn.type !== 'sorobanAuthorizedFunctionTypeContractFn' ||
+        fn.contractFn.toXdr('base64') !== call
+      ) {
+        return { error: 'HostError: Error(Auth, InvalidAction)\n\nan entry is not for this call' };
+      }
       const credentials = entry.credentials.address;
       const address = Address.fromScAddress(credentials.address).toString();
-      if (address === this.serverKey.publicKey()) continue;
-      const issued = this.sep45Challenges.get(address);
-      if (issued === undefined)
-        return json(400, { error: 'challenge not found', reason: 'challenge_not_found' });
-      // The entry must be unchanged apart from its signature.
-      const unsigned = new xdr.SorobanAuthorizationEntry({
-        credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
-          new xdr.SorobanAddressCredentials({
-            address: credentials.address,
-            nonce: credentials.nonce,
-            signatureExpirationLedger: credentials.signatureExpirationLedger,
-            signature: xdr.ScVal.scvVoid(),
+      if (
+        credentials.signatureExpirationLedger <= this.ledgerSequence ||
+        !entrySignedBy(entry, this.entrySignerOf(address))
+      ) {
+        return {
+          error: `HostError: Error(Auth, InvalidSignature)\n\nEvent log (newest first):\n   0: ${address} failed to authorize`,
+        };
+      }
+      readWrite.push(
+        xdr.LedgerKey.contractData(
+          new xdr.LedgerKeyContractData({
+            contract: credentials.address,
+            key: xdr.ScVal.scvLedgerKeyNonce(new xdr.ScNonceKey({ nonce: credentials.nonce })),
+            durability: xdr.ContractDataDurability.temporary,
           }),
         ),
-        rootInvocation: entry.rootInvocation,
-      });
-      if (!issued.includes(unsigned.toXdr('base64')))
-        return json(400, { error: 'changed', reason: 'challenge_mismatch' });
-      const signerKey = this.contractSigners.get(address);
-      const payload = hash(
-        buildAuthorizationEntryPreimage(
-          entry,
-          credentials.signatureExpirationLedger,
-          PASSPHRASE,
-        ).toXdr(),
       );
-      const signature = credentials.signature;
-      const item = signature.type === 'scvVec' ? signature.vec?.[0] : undefined;
-      const sig =
-        item?.type === 'scvMap'
-          ? item.map?.find((e) => e.key.type === 'scvSymbol' && String(e.key.sym) === 'signature')
-              ?.val
-          : undefined;
-      if (
-        !signerKey ||
-        sig?.type !== 'scvBytes' ||
-        !Keypair.fromPublicKey(signerKey).verify(payload, sig.bytes.value)
-      ) {
-        return json(400, { error: 'authorization failed', reason: 'authorization_failed' });
-      }
-      this.sep45Challenges.delete(address);
-      return json(200, { token: makeToken(address) });
     }
-    return json(400, { error: 'no client entry', reason: 'invalid_challenge' });
+    readWrite.push(...(this.simulation.extraWrites ?? []));
+    const readOnly = [
+      contractDataKey(this.webAuthContract, xdr.ScVal.scvLedgerKeyContractInstance()),
+    ];
+    return {
+      transactionData: new SorobanDataBuilder()
+        .setFootprint(readOnly, readWrite)
+        .build()
+        .toXdr('base64'),
+    };
   }
 
   // --- Codes ---
@@ -624,6 +717,58 @@ function authEntry(
       subInvocations: [],
     }),
   });
+}
+
+/** An entry as issued: with no signature. */
+function withoutSignature(entry: xdr.SorobanAuthorizationEntry): xdr.SorobanAuthorizationEntry {
+  if (entry.credentials.type !== 'sorobanCredentialsAddress') return entry;
+  const credentials = entry.credentials.address;
+  return new xdr.SorobanAuthorizationEntry({
+    credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+      new xdr.SorobanAddressCredentials({
+        address: credentials.address,
+        nonce: credentials.nonce,
+        signatureExpirationLedger: credentials.signatureExpirationLedger,
+        signature: xdr.ScVal.scvVoid(),
+      }),
+    ),
+    rootInvocation: entry.rootInvocation,
+  });
+}
+
+/** Whether an entry carries a valid Ed25519 signature by a key, in the standard form. */
+function entrySignedBy(entry: xdr.SorobanAuthorizationEntry, key: string | undefined): boolean {
+  if (key === undefined || entry.credentials.type !== 'sorobanCredentialsAddress') return false;
+  const credentials = entry.credentials.address;
+  const payload = hash(
+    buildAuthorizationEntryPreimage(
+      entry,
+      credentials.signatureExpirationLedger,
+      PASSPHRASE,
+    ).toXdr(),
+  );
+  const signature = credentials.signature;
+  const item = signature.type === 'scvVec' ? signature.vec?.[0] : undefined;
+  const sig =
+    item?.type === 'scvMap'
+      ? item.map?.find((e) => e.key.type === 'scvSymbol' && String(e.key.sym) === 'signature')?.val
+      : undefined;
+  return sig?.type === 'scvBytes' && Keypair.fromPublicKey(key).verify(payload, sig.bytes.value);
+}
+
+/** The ledger key of a contract's data entry. */
+export function contractDataKey(
+  contract: string,
+  key: xdr.ScVal,
+  durability = xdr.ContractDataDurability.persistent,
+): xdr.LedgerKey {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: Address.fromString(contract).toScAddress(),
+      key,
+      durability,
+    }),
+  );
 }
 
 function listsSubject(registration: Registration, subject: string): boolean {

@@ -1,4 +1,4 @@
-import { Networks } from '@stellar/stellar-sdk';
+import { Keypair, Networks } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import { createContext, resolveConfig } from '../../src/config.js';
 import { ConfigurationError, StellarKeyRecovery } from '../../src/index.js';
@@ -61,6 +61,20 @@ describe('resolveConfig', () => {
       { network: 'testnet', clientDomain: { domain: 'https://wallet.example.com' } },
       /clientDomain/,
     ],
+    [
+      { network: 'testnet', clientDomain: { domain: 'wallet.example.com', signingKey: 'nope' } },
+      /clientDomain.signingKey/,
+    ],
+    [
+      {
+        network: 'testnet',
+        clientDomain: {
+          domain: 'wallet.example.com',
+          signingKey: 'CCA6SGZCJ3KHGTI6WEDRXWXN5DMFGDXWSSJUMDVY53G4WDR7D37PRPAH',
+        },
+      },
+      /clientDomain.signingKey/,
+    ],
     [{ network: 'testnet', timeoutMs: 0 }, /timeoutMs/],
     [{ network: 'testnet', payments: { preferredAssets: ['BTC'] } }, /preferredAssets/],
     [{ network: 'testnet', payments: { maxPricePerCode: { XLM: 'ten' } } }, /maxPricePerCode/],
@@ -108,5 +122,67 @@ describe('serverConfig', () => {
       signingKey: server.serverKey.publicKey(),
     });
     expect(server.requests).toHaveLength(1);
+  });
+});
+
+describe('clientDomainAccount', () => {
+  const DOMAIN = 'wallet.example.com';
+
+  it("loads the SIGNING_KEY of the domain's stellar.toml once, and retries after a failure", async () => {
+    const server = new FakeServer();
+    const ctx = createContext({
+      network: 'testnet',
+      fetch: server.fetch,
+      clientDomain: { domain: DOMAIN, signTransaction: Keypair.random() },
+    });
+    await expect(ctx.clientDomainAccount()).rejects.toMatchObject({
+      name: 'NetworkError',
+      message: expect.stringContaining(`https://${DOMAIN}/.well-known/stellar.toml`),
+    });
+    const key = Keypair.random().publicKey();
+    server.stellarTomls.set(DOMAIN, `SIGNING_KEY="${key}"\n`);
+    await expect(ctx.clientDomainAccount()).resolves.toBe(key);
+    await expect(ctx.clientDomainAccount()).resolves.toBe(key);
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it.each([
+    ['no SIGNING_KEY', 'VERSION="2.0.0"'],
+    [
+      'a SIGNING_KEY that is not an account',
+      'SIGNING_KEY="CCA6SGZCJ3KHGTI6WEDRXWXN5DMFGDXWSSJUMDVY53G4WDR7D37PRPAH"',
+    ],
+    ['invalid TOML', 'SIGNING_KEY = ['],
+  ])('refuses a stellar.toml with %s', async (_name, toml) => {
+    const server = new FakeServer();
+    server.stellarTomls.set(DOMAIN, toml);
+    const ctx = createContext({
+      network: 'testnet',
+      fetch: server.fetch,
+      clientDomain: { domain: DOMAIN, signTransaction: Keypair.random() },
+    });
+    await expect(ctx.clientDomainAccount()).rejects.toMatchObject({
+      name: 'SecurityError',
+      code: 'invalid_stellar_toml',
+    });
+  });
+
+  it('uses a pinned signing key, loading nothing', async () => {
+    const server = new FakeServer();
+    const key = Keypair.random().publicKey();
+    const ctx = createContext({
+      network: 'testnet',
+      fetch: server.fetch,
+      clientDomain: { domain: DOMAIN, signingKey: key, signTransaction: Keypair.random() },
+    });
+    await expect(ctx.clientDomainAccount()).resolves.toBe(key);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it('needs a client domain', async () => {
+    const ctx = createContext({ network: 'testnet', fetch: new FakeServer().fetch });
+    await expect(ctx.clientDomainAccount()).rejects.toMatchObject({
+      name: 'ConfigurationError',
+    });
   });
 });

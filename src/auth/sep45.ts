@@ -1,16 +1,21 @@
 import {
+  Account,
   Address,
   authorizeEntry,
+  BASE_FEE,
   buildAuthorizationEntryPreimage,
   hash,
   Keypair,
-  StrKey,
+  Operation,
+  TimeoutInfinite,
+  TransactionBuilder,
   xdr,
 } from '@stellar/stellar-sdk';
 import type { Context } from '../config.js';
 import { ConfigurationError, SecurityError, StellarKeyRecoveryError } from '../errors.js';
 import { type Session, sessionFromToken } from '../session.js';
 import type { EntrySigner } from '../signers.js';
+import { getLatestLedger, rpcUrlFor, simulateTransaction } from '../stellar/rpc.js';
 import { webAuthDomainOf } from '../stellar-toml.js';
 import { assertContractAddress } from '../validation.js';
 import { getValidSession, storeSession } from './store.js';
@@ -37,8 +42,36 @@ interface ChallengeResponse {
 const WEB_AUTH_FUNCTION = 'web_auth_verify';
 
 /**
+ * The most ledgers after the latest that the SDK lets a SEP-45 signature stay
+ * valid: about 30 minutes of today's 5-second ledgers. SEP-45 asks clients to
+ * keep their signatures short-lived. The server sets the expiration of the
+ * entries the client signs (about 5 minutes ahead) and must get them back
+ * unchanged, so the SDK cannot shorten it: it refuses to sign for longer.
+ */
+export const MAX_SIGNATURE_LEDGERS = 360;
+
+/**
+ * A source account for simulations, which need one but never charge it: the
+ * all-zero key, as stellar-sdk's contract client uses.
+ */
+const SIMULATION_SOURCE = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+
+/**
  * Logs in as a contract account with SEP-45. The token authenticates the
  * contract account as a `stellar_address` identity of the accounts that list it.
+ *
+ * Before the account's signer is called, the challenge is checked as SEP-45
+ * asks of clients (see {@link readSep45Challenge}). Once the entries are signed,
+ * the call they authorize is simulated through Stellar RPC: it must succeed,
+ * and change nothing but the entries' nonces.
+ *
+ * @throws {SecurityError} `invalid_challenge` if the challenge fails a check,
+ *   or `unexpected_effects` if its call would change more than the nonces
+ * @throws {StellarKeyRecoveryError} `authorization_failed` if the call fails
+ *   when simulated: the contract's `__check_auth` refused the signature, or the
+ *   contract account does not exist on the network
+ * @throws {ConfigurationError} `rpc_url_required` if no RPC server is
+ *   configured (on pubnet, pass `rpcUrl`)
  */
 export async function loginWithSep45(ctx: Context, options: Sep45LoginOptions): Promise<Session> {
   const { account } = options;
@@ -49,6 +82,14 @@ export async function loginWithSep45(ctx: Context, options: Sep45LoginOptions): 
     if (stored !== undefined) return stored;
   }
 
+  const rpcUrl = rpcUrlFor(ctx, 'Logging in with SEP-45');
+  const clientDomain = ctx.config.clientDomain;
+  if (clientDomain !== undefined && clientDomain.signAuthEntry === undefined) {
+    throw new ConfigurationError(
+      'clientDomain.signAuthEntry is needed to sign SEP-45 challenges for the client domain',
+      { code: 'invalid_config' },
+    );
+  }
   const server = await ctx.serverConfig(options.signal);
   if (server.webAuthForContractsEndpoint === undefined || server.webAuthContractId === undefined) {
     throw new ConfigurationError(
@@ -58,13 +99,8 @@ export async function loginWithSep45(ctx: Context, options: Sep45LoginOptions): 
       },
     );
   }
-  const clientDomain = ctx.config.clientDomain;
-  if (clientDomain !== undefined && clientDomain.signAuthEntry === undefined) {
-    throw new ConfigurationError(
-      'clientDomain.signAuthEntry is needed to sign SEP-45 challenges for the client domain',
-      { code: 'invalid_config' },
-    );
-  }
+  const clientDomainAccount =
+    clientDomain === undefined ? undefined : await ctx.clientDomainAccount(options.signal);
   const passphrase = ctx.config.networkPassphrase;
 
   const challenge = await ctx.http.api<ChallengeResponse>({
@@ -99,17 +135,20 @@ export async function loginWithSep45(ctx: Context, options: Sep45LoginOptions): 
     webAuthDomain: webAuthDomainOf(server.webAuthForContractsEndpoint),
     serverAccount: server.signingKey,
     webAuthContractId: server.webAuthContractId,
-    clientDomain: clientDomain?.domain,
+    clientDomain:
+      clientDomain === undefined || clientDomainAccount === undefined
+        ? undefined
+        : { domain: clientDomain.domain, account: clientDomainAccount },
     networkPassphrase: passphrase,
+    latestLedger: await getLatestLedger(ctx, rpcUrl, options.signal),
   });
 
   const signedEntries: xdr.SorobanAuthorizationEntry[] = [];
   for (const entry of checked.entries) {
-    const credentials = addressCredentials(entry);
-    const address = credentials ? Address.fromScAddress(credentials.address).toString() : undefined;
+    const address = addressOf(entry);
     if (address === account) {
       signedEntries.push(await signEntry(entry, options.signer, passphrase, 'contract account'));
-    } else if (address !== undefined && address === checked.clientDomainAccount) {
+    } else if (address === checked.clientDomainAccount) {
       signedEntries.push(
         await signEntry(
           entry,
@@ -122,6 +161,18 @@ export async function loginWithSep45(ctx: Context, options: Sep45LoginOptions): 
       signedEntries.push(entry);
     }
   }
+
+  await simulateCall(
+    ctx,
+    rpcUrl,
+    {
+      webAuthContractId: server.webAuthContractId,
+      args: checked.args,
+      entries: signedEntries,
+      networkPassphrase: passphrase,
+    },
+    options.signal,
+  );
 
   const verified = await ctx.http.api<{ token: string }>({
     method: 'POST',
@@ -155,27 +206,38 @@ export interface Sep45ChallengeExpectations {
   /** The server's `SIGNING_KEY`. */
   readonly serverAccount: string;
   readonly webAuthContractId: string;
-  /** The client domain asked for, if any. */
-  readonly clientDomain?: string | undefined;
+  /**
+   * The client domain asked for, if any, and its account (the `SIGNING_KEY`
+   * of its `stellar.toml`).
+   */
+  readonly clientDomain?: { readonly domain: string; readonly account: string } | undefined;
   readonly networkPassphrase: string;
+  /** The latest ledger, to check how long the entries the client signs stay valid. */
+  readonly latestLedger: number;
 }
 
 export interface CheckedSep45Challenge {
   readonly entries: readonly xdr.SorobanAuthorizationEntry[];
-  /** The client domain's account, when a client domain was asked for. */
+  /** The argument of `web_auth_verify`, the same in every entry. */
+  readonly args: xdr.ScVal;
+  /**
+   * The client domain's account, when the challenge verifies the client
+   * domain asked for: a server that does not verify it leaves it out.
+   */
   readonly clientDomainAccount: string | undefined;
   readonly nonce: string;
 }
 
 /**
- * Checks a SEP-45 challenge as SEP-45 asks of clients: every entry calls only
- * `web_auth_verify` on the web auth contract, with the same arguments, for
- * the expected account, domains and server key; there is one entry for the
- * server, already validly signed, one for the contract account, and one for
- * the client domain's account if one was asked for, and no others.
+ * Checks a SEP-45 challenge as SEP-45 asks of clients before signing: every
+ * entry calls only `web_auth_verify` on the web auth contract, with no
+ * sub-invocations and the same arguments, for the expected account, domains
+ * and server key; there is one entry for the server, already validly signed,
+ * one for the contract account, and one for the client domain's account if
+ * the server verifies the client domain asked for, and no others.
  *
- * It does not simulate the call (SEP-45's optional last check): the entries
- * authorize nothing but `web_auth_verify`, with no sub-invocations.
+ * The entries the client signs must stay valid for at most
+ * {@link MAX_SIGNATURE_LEDGERS} ledgers after the latest.
  *
  * @throws {SecurityError} `invalid_challenge` if any check fails
  */
@@ -194,7 +256,8 @@ export function readSep45Challenge(
   }
 
   let argsXdr: string | undefined;
-  let args: Map<string, string> | undefined;
+  let args: xdr.ScVal | undefined;
+  let values: Map<string, string> | undefined;
   const byAddress = new Map<string, xdr.SorobanAuthorizationEntry>();
   for (const entry of entries) {
     const invocation = entry.rootInvocation;
@@ -211,10 +274,12 @@ export function readSep45Challenge(
       throw invalid(`an entry calls ${String(call.functionName)}, not ${WEB_AUTH_FUNCTION}`);
     }
     if (call.args.length !== 1) throw invalid('an entry does not have exactly one argument');
-    const thisArgsXdr = (call.args[0] as xdr.ScVal).toXdr('base64');
+    const thisArgs = call.args[0] as xdr.ScVal;
+    const thisArgsXdr = thisArgs.toXdr('base64');
     if (argsXdr === undefined) {
       argsXdr = thisArgsXdr;
-      args = readArgs(call.args[0] as xdr.ScVal);
+      args = thisArgs;
+      values = readArgs(thisArgs);
     } else if (thisArgsXdr !== argsXdr) {
       throw invalid('its entries do not all have the same arguments');
     }
@@ -226,11 +291,11 @@ export function readSep45Challenge(
     byAddress.set(address, entry);
   }
 
-  const values = args as Map<string, string>;
+  const argValues = values as Map<string, string>;
   const expectArg = (name: string, value: string): void => {
-    if (values.get(name) !== value) {
+    if (argValues.get(name) !== value) {
       throw invalid(
-        `its ${name} is ${JSON.stringify(values.get(name))}, not ${JSON.stringify(value)}`,
+        `its ${name} is ${JSON.stringify(argValues.get(name))}, not ${JSON.stringify(value)}`,
       );
     }
   };
@@ -238,10 +303,9 @@ export function readSep45Challenge(
   expectArg('home_domain', expected.homeDomain);
   expectArg('web_auth_domain', expected.webAuthDomain);
   expectArg('web_auth_domain_account', expected.serverAccount);
-  const nonce = values.get('nonce');
+  const nonce = argValues.get('nonce');
   if (nonce === undefined || nonce === '') throw invalid('it has no nonce');
 
-  let clientDomainAccount: string | undefined;
   const allowed = new Set([
     'account',
     'home_domain',
@@ -249,15 +313,20 @@ export function readSep45Challenge(
     'web_auth_domain_account',
     'nonce',
   ]);
-  if (expected.clientDomain !== undefined) {
-    expectArg('client_domain', expected.clientDomain);
-    clientDomainAccount = values.get('client_domain_account');
-    if (clientDomainAccount === undefined || !StrKey.isValidEd25519PublicKey(clientDomainAccount)) {
-      throw invalid('it has no valid client_domain_account');
+  // SEP-45 lets a server ignore the client domain asked for, leaving both
+  // arguments out. When it verifies it, they must name the domain asked for
+  // and its account.
+  let clientDomainAccount: string | undefined;
+  if (argValues.has('client_domain') || argValues.has('client_domain_account')) {
+    if (expected.clientDomain === undefined) {
+      throw invalid('it verifies a client domain, but none was asked for');
     }
+    expectArg('client_domain', expected.clientDomain.domain);
+    expectArg('client_domain_account', expected.clientDomain.account);
+    clientDomainAccount = expected.clientDomain.account;
     allowed.add('client_domain').add('client_domain_account');
   }
-  for (const name of values.keys()) {
+  for (const name of argValues.keys()) {
     if (!allowed.has(name)) throw invalid(`it has an unexpected argument, ${name}`);
   }
 
@@ -279,13 +348,98 @@ export function readSep45Challenge(
   );
   for (const address of [expected.account, clientDomainAccount]) {
     if (address === undefined) continue;
-    const credentials = addressCredentials(byAddress.get(address) as xdr.SorobanAuthorizationEntry);
-    if (!credentials || credentials.signatureExpirationLedger === 0) {
-      throw invalid(`the entry for ${address} has no signature expiration ledger`);
+    const credentials = addressCredentials(
+      byAddress.get(address) as xdr.SorobanAuthorizationEntry,
+    ) as xdr.SorobanAddressCredentials;
+    const expiration = credentials.signatureExpirationLedger;
+    if (expiration <= expected.latestLedger) {
+      throw invalid(
+        `the entry for ${address} expires at ledger ${expiration}, which has passed (the latest is ${expected.latestLedger})`,
+      );
+    }
+    if (expiration > expected.latestLedger + MAX_SIGNATURE_LEDGERS) {
+      throw invalid(
+        `a signature of the entry for ${address} would stay valid until ledger ${expiration}, ${expiration - expected.latestLedger} ledgers after the latest: the SDK signs for at most ${MAX_SIGNATURE_LEDGERS}`,
+      );
     }
   }
 
-  return { entries, clientDomainAccount, nonce };
+  return { entries, args: args as xdr.ScVal, clientDomainAccount, nonce };
+}
+
+/**
+ * Checks what a simulated SEP-45 call would change, as SEP-45 asks of
+ * clients: only the nonces of the entries' addresses, and the web auth
+ * contract's instance, which a call restoring it from the archive writes.
+ *
+ * @param transactionData - the simulation's resources, with the call's footprint
+ * @throws {SecurityError} `unexpected_effects` if it would change anything else
+ */
+export function checkSep45Footprint(
+  transactionData: xdr.SorobanTransactionData,
+  allowed: { readonly nonces: readonly string[]; readonly webAuthContractId: string },
+): void {
+  for (const key of transactionData.resources.footprint.readWrite) {
+    if (key.type === 'contractData') {
+      const contract = scAddressOf(key.contractData.contract);
+      const kind = key.contractData.key.type;
+      if (kind === 'scvLedgerKeyNonce' && contract !== undefined) {
+        if (allowed.nonces.includes(contract)) continue;
+      } else if (kind === 'scvLedgerKeyContractInstance') {
+        if (contract === allowed.webAuthContractId) continue;
+      }
+    }
+    throw new SecurityError(
+      `The call the SEP-45 challenge authorizes would change ${describeLedgerKey(key)}, but SEP-45 lets it change only the entries' nonces`,
+      { code: 'unexpected_effects' },
+    );
+  }
+}
+
+/**
+ * Simulates the `web_auth_verify` call that signed entries authorize, and
+ * checks that it succeeds and would change nothing but the entries' nonces.
+ */
+async function simulateCall(
+  ctx: Context,
+  rpcUrl: string,
+  call: {
+    readonly webAuthContractId: string;
+    readonly args: xdr.ScVal;
+    readonly entries: readonly xdr.SorobanAuthorizationEntry[];
+    readonly networkPassphrase: string;
+  },
+  signal: AbortSignal | undefined,
+): Promise<void> {
+  const transaction = new TransactionBuilder(new Account(SIMULATION_SOURCE, '0'), {
+    fee: BASE_FEE,
+    networkPassphrase: call.networkPassphrase,
+  })
+    .addOperation(
+      Operation.invokeContractFunction({
+        contract: call.webAuthContractId,
+        function: WEB_AUTH_FUNCTION,
+        args: [call.args],
+        auth: [...call.entries],
+      }),
+    )
+    .setTimeout(TimeoutInfinite)
+    .build();
+  const simulation = await simulateTransaction(ctx, rpcUrl, transaction, signal);
+  if (simulation.error !== undefined) {
+    // An Auth error is the usual failure, and RPC gives no more than its code.
+    const hint = simulation.error.includes('Error(Auth,')
+      ? ' (does the contract account exist on this network, and does its __check_auth accept the signature?)'
+      : '';
+    throw new StellarKeyRecoveryError(
+      `The call the SEP-45 challenge authorizes fails when simulated, so the server would refuse it: ${firstLine(simulation.error)}${hint}`,
+      { code: 'authorization_failed' },
+    );
+  }
+  checkSep45Footprint(simulation.transactionData as xdr.SorobanTransactionData, {
+    nonces: call.entries.map((entry) => addressOf(entry) as string),
+    webAuthContractId: call.webAuthContractId,
+  });
 }
 
 /** Returns an entry's address credentials, of either version. */
@@ -296,6 +450,39 @@ function addressCredentials(
   if (credentials.type === 'sorobanCredentialsAddress') return credentials.address;
   if (credentials.type === 'sorobanCredentialsAddressV2') return credentials.addressV2;
   return undefined;
+}
+
+/** Returns the address an entry's credentials are for. */
+function addressOf(entry: xdr.SorobanAuthorizationEntry): string | undefined {
+  const credentials = addressCredentials(entry);
+  return credentials === undefined ? undefined : scAddressOf(credentials.address);
+}
+
+function scAddressOf(address: xdr.ScAddress): string | undefined {
+  try {
+    return Address.fromScAddress(address).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function describeLedgerKey(key: xdr.LedgerKey): string {
+  if (key.type !== 'contractData') return `a ledger entry of type ${key.type}`;
+  const contract = scAddressOf(key.contractData.contract) ?? 'an unknown address';
+  switch (key.contractData.key.type) {
+    case 'scvLedgerKeyNonce':
+      return `a nonce of ${contract}`;
+    case 'scvLedgerKeyContractInstance':
+      return `the instance of ${contract}`;
+    default:
+      return `data of ${contract}`;
+  }
+}
+
+/** The first line of an RPC error, which goes on to list diagnostic events. */
+function firstLine(message: string): string {
+  const line = message.split('\n', 1)[0]?.trim() ?? '';
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
 }
 
 function readArgs(value: xdr.ScVal): Map<string, string> {
@@ -363,8 +550,8 @@ async function signEntry(
 ): Promise<xdr.SorobanAuthorizationEntry> {
   const credentials = addressCredentials(entry) as xdr.SorobanAddressCredentials;
   try {
-    // Signed until the expiration the server issued: the entry must come back
-    // unchanged apart from its signature.
+    // Signed until the expiration the server issued, which readSep45Challenge
+    // bounded: the entry must come back unchanged apart from its signature.
     return await authorizeEntry(
       entry,
       signer,

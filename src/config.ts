@@ -7,7 +7,7 @@ import { parseHttpUrl } from './internal/url.js';
 import { NETWORKS, type NetworkName, type X402Network } from './networks.js';
 import { MemoryTokenStore, type TokenStore } from './session.js';
 import type { EntrySigner, PaymentSigner, TransactionSigner } from './signers.js';
-import { loadServerConfig, type ServerConfig } from './stellar-toml.js';
+import { loadClientDomainAccount, loadServerConfig, type ServerConfig } from './stellar-toml.js';
 
 /** An asset the server accepts payments for codes in. */
 export type PaymentAsset = 'XLM' | 'USDC';
@@ -71,6 +71,14 @@ export interface PaymentPreferences {
 export interface ClientDomainConfig {
   /** The wallet's domain, without scheme or path (for example `wallet.example.com`). */
   readonly domain: string;
+  /**
+   * The `SIGNING_KEY` of the domain's `stellar.toml` (`G...`): the account a
+   * challenge must name for the domain before the SDK has it signed. Leave
+   * it out to have the SDK read it from
+   * `https://<domain>/.well-known/stellar.toml` once; a browser wallet then
+   * needs that file to allow cross-origin reads, as SEP-1 asks.
+   */
+  readonly signingKey?: string;
   /** Signs SEP-10 challenges with the domain's signing key. */
   readonly signTransaction?: TransactionSigner;
   /** Signs SEP-45 challenge entries with the domain's signing key. */
@@ -101,8 +109,10 @@ export interface StellarKeyRecoveryConfig {
   /** The Horizon server used to load accounts and submit transactions. */
   readonly horizonUrl?: string;
   /**
-   * The Stellar RPC server used to build x402 payments. Defaults to SDF's on
-   * testnet; required on pubnet to pay for codes (see
+   * The Stellar RPC server used to build x402 payments and to check SEP-45
+   * logins: the latest ledger before signing, and a simulation of the signed
+   * call before sending it. Defaults to SDF's on testnet; required on pubnet
+   * to pay for codes and to log in with SEP-45 (see
    * https://developers.stellar.org/docs/data/apis/rpc/providers).
    */
   readonly rpcUrl?: string;
@@ -208,6 +218,14 @@ export function resolveConfig(config: StellarKeyRecoveryConfig): ResolvedConfig 
       },
     );
   }
+  if (
+    config.clientDomain?.signingKey !== undefined &&
+    !StrKey.isValidEd25519PublicKey(config.clientDomain.signingKey)
+  ) {
+    throw new ConfigurationError('clientDomain.signingKey must be an account address (G...)', {
+      code: 'invalid_config',
+    });
+  }
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new ConfigurationError('timeoutMs must be a positive number', { code: 'invalid_config' });
@@ -280,6 +298,13 @@ export interface Context {
   readonly tokens: TokenStore;
   /** The server's `stellar.toml` values, loaded once and kept. */
   serverConfig(signal?: AbortSignal): Promise<ServerConfig>;
+  /**
+   * The client domain's account: `clientDomain.signingKey`, or the
+   * `SIGNING_KEY` of the domain's `stellar.toml`, loaded once and kept.
+   *
+   * @throws {ConfigurationError} if no client domain is configured
+   */
+  clientDomainAccount(signal?: AbortSignal): Promise<string>;
 }
 
 export function createContext(config: StellarKeyRecoveryConfig): Context {
@@ -289,22 +314,43 @@ export function createContext(config: StellarKeyRecoveryConfig): Context {
     timeoutMs: resolved.timeoutMs,
     onEvent: config.onEvent,
   });
-  let pending: Promise<ServerConfig> | undefined;
+  const serverConfig = shared(() => loadServerConfig(http, resolved, undefined));
+  const clientDomainAccount = shared(async () => {
+    const clientDomain = resolved.clientDomain;
+    if (clientDomain === undefined) {
+      throw new ConfigurationError('No clientDomain is configured', { code: 'invalid_config' });
+    }
+    return (
+      clientDomain.signingKey ??
+      loadClientDomainAccount(http, clientDomain.domain, resolved.allowHttp, undefined)
+    );
+  });
   return {
     config: resolved,
     http,
     tokens: config.tokenStore ?? new MemoryTokenStore(),
-    serverConfig(signal) {
-      if (pending === undefined) {
-        // Loaded without any caller's signal, as every caller shares the
-        // load: a caller that cancels stops only its own wait.
-        pending = loadServerConfig(http, resolved, undefined);
-        // Forget a failure, so that the next call tries again.
-        pending.catch(() => {
-          pending = undefined;
-        });
-      }
-      return abortable(pending, signal, "Loading the server's stellar.toml");
-    },
+    serverConfig: (signal) =>
+      abortable(serverConfig(), signal, "Loading the server's stellar.toml"),
+    clientDomainAccount: (signal) =>
+      abortable(clientDomainAccount(), signal, "Loading the client domain's stellar.toml"),
+  };
+}
+
+/**
+ * Runs a load once and shares it. It runs without any caller's signal, as
+ * every caller shares it: a caller that cancels stops only its own wait. A
+ * failure is forgotten, so that the next call tries again.
+ */
+function shared<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return () => {
+    if (pending === undefined) {
+      const started = load();
+      pending = started;
+      started.catch(() => {
+        if (pending === started) pending = undefined;
+      });
+    }
+    return pending;
   };
 }

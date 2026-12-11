@@ -18,8 +18,9 @@ export interface NetworkPreset {
   /** The Horizon server used to load accounts and submit transactions. */
   readonly horizonUrl: string;
   /**
-   * The Stellar RPC server used to build x402 payments. There is no default
-   * on pubnet: pass `rpcUrl` to pay for codes there.
+   * The Stellar RPC server used to build x402 payments and to check SEP-45
+   * challenges. There is no default on pubnet: pass `rpcUrl` to pay for codes
+   * or log in with SEP-45 there.
    */
   readonly rpcUrl: string | undefined;
   /** The x402 (CAIP-2) identifier of the network. */

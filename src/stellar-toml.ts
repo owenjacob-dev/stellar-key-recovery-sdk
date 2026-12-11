@@ -51,20 +51,7 @@ export async function loadServerConfig(
     };
   }
 
-  const url = `${options.allowHttp && options.homeDomain.startsWith('localhost') ? 'http' : 'https'}://${options.homeDomain}/.well-known/stellar.toml`;
-  const response = await http.send({ method: 'GET', url, accept: 'text/plain', signal });
-  if (response.status !== 200) {
-    throw new NetworkError(`Could not load ${url}: it answered ${response.status}`, {
-      code: 'network_error',
-    });
-  }
-
-  let toml: Record<string, unknown>;
-  try {
-    toml = parseToml(response.text) as Record<string, unknown>;
-  } catch (cause) {
-    throw new SecurityError(`${url} is not valid TOML`, { code: 'invalid_stellar_toml', cause });
-  }
+  const { url, toml } = await fetchStellarToml(http, options.homeDomain, options.allowHttp, signal);
 
   const passphrase = toml.NETWORK_PASSPHRASE;
   if (passphrase !== options.networkPassphrase) {
@@ -120,6 +107,48 @@ export async function loadServerConfig(
     webAuthForContractsEndpoint,
     webAuthContractId,
   };
+}
+
+/**
+ * Loads the `SIGNING_KEY` of a client domain's `stellar.toml`: the client
+ * domain's account, which SEP-10 and SEP-45 challenges must name for the
+ * domain, and whose signature verifies it.
+ */
+export async function loadClientDomainAccount(
+  http: HttpClient,
+  domain: string,
+  allowHttp: boolean,
+  signal?: AbortSignal,
+): Promise<string> {
+  const { url, toml } = await fetchStellarToml(http, domain, allowHttp, signal);
+  const signingKey = toml.SIGNING_KEY;
+  if (typeof signingKey !== 'string' || !StrKey.isValidEd25519PublicKey(signingKey)) {
+    throw new SecurityError(
+      `${url} has no valid SIGNING_KEY, so the client domain cannot be verified (or pass clientDomain.signingKey)`,
+      { code: 'invalid_stellar_toml' },
+    );
+  }
+  return signingKey;
+}
+
+async function fetchStellarToml(
+  http: HttpClient,
+  domain: string,
+  allowHttp: boolean,
+  signal: AbortSignal | undefined,
+): Promise<{ url: string; toml: Record<string, unknown> }> {
+  const url = `${allowHttp && domain.startsWith('localhost') ? 'http' : 'https'}://${domain}/.well-known/stellar.toml`;
+  const response = await http.send({ method: 'GET', url, accept: 'text/plain', signal });
+  if (response.status !== 200) {
+    throw new NetworkError(`Could not load ${url}: it answered ${response.status}`, {
+      code: 'network_error',
+    });
+  }
+  try {
+    return { url, toml: parseToml(response.text) as Record<string, unknown> };
+  } catch (cause) {
+    throw new SecurityError(`${url} is not valid TOML`, { code: 'invalid_stellar_toml', cause });
+  }
 }
 
 function endpoint(
