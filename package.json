@@ -1,0 +1,84 @@
+{
+  "name": "stellar-key-recovery-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for wallets integrating Stellar Key Recovery: SEP-30 account recovery with SEP-10 and SEP-45 login, phone and email verification, and x402 payments for codes.",
+  "keywords": [
+    "stellar",
+    "sep-30",
+    "sep-10",
+    "sep-45",
+    "account-recovery",
+    "wallet",
+    "x402",
+    "soroban"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/owenjacob-dev/stellar-key-recovery-sdk.git"
+  },
+  "homepage": "https://github.com/owenjacob-dev/stellar-key-recovery-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/owenjacob-dev/stellar-key-recovery-sdk/issues"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc -p tsconfig.lib.json && tsc -p tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run --project unit",
+    "test:watch": "vitest --project unit",
+    "test:integration": "vitest run --project integration",
+    "check:package": "publint --strict && attw --pack . --profile node16",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "check": "npm run lint && npm run typecheck && npm test && npm run build && npm run check:package && npm run check:bundle",
+    "prepublishOnly": "npm run check"
+  },
+  "dependencies": {
+    "@x402/fetch": "~2.33.0",
+    "@x402/stellar": "~2.33.0",
+    "smol-toml": "^1.9.1"
+  },
+  "peerDependencies": {
+    "@stellar/stellar-sdk": "^17.4.0"
+  },
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
+    "@biomejs/biome": "^2.6.10",
+    "@stellar/stellar-sdk": "^17.5.0",
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.28.2",
+    "publint": "^0.3.25",
+    "tsdown": "^0.23.9",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "esbuild": false
+  }
+}

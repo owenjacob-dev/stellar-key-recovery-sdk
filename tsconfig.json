@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "./tsconfig.lib.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "paths": {
+      "stellar-key-recovery-sdk": ["./src/index.ts"]
+    }
+  },
+  "include": ["src", "test", "examples", "*.config.ts"]
+}
