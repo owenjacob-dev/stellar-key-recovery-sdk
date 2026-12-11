@@ -30,6 +30,8 @@ export {
   type PaymentErrorCode,
   RecoveryError,
   type RejectedPaymentOption,
+  RpcError,
+  type RpcErrorCode,
   SecurityError,
   type SentPayment,
   type Sep10FailureReason,

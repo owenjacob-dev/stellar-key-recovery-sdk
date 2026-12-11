@@ -9,6 +9,7 @@
  * - {@link SecurityError}: a response failed one of the SDK's security checks.
  * - {@link PaymentError}: buying codes with x402 failed.
  * - {@link HorizonError}: Horizon refused a request or a transaction.
+ * - {@link RpcError}: Stellar RPC refused a request.
  * - {@link RecoveryError}: an account could not be recovered as asked.
  * - {@link ConfigurationError}: the SDK is not configured for what was asked.
  */
@@ -294,6 +295,26 @@ export class HorizonError extends StellarKeyRecoveryError {
     super(message, options);
     this.status = options.status;
     this.resultCodes = options.resultCodes;
+  }
+}
+
+/** Codes of {@link RpcError}. */
+export type RpcErrorCode = 'rpc_error' | 'invalid_response';
+
+/**
+ * Stellar RPC refused a request, or answered with something the SDK cannot
+ * read. The SDK uses RPC to check SEP-45 challenges before it signs and sends
+ * them (the latest ledger, and a simulation of the call they authorize).
+ */
+export class RpcError extends StellarKeyRecoveryError {
+  override readonly name: string = 'RpcError';
+  declare readonly code: RpcErrorCode;
+  /** The HTTP status of the RPC server's response. */
+  readonly status: number;
+
+  constructor(message: string, options: { code: RpcErrorCode; status: number; cause?: unknown }) {
+    super(message, options);
+    this.status = options.status;
   }
 }
 

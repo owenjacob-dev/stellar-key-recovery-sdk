@@ -6,9 +6,26 @@
 // They create fresh accounts with friendbot, so they need no secrets, and
 // they delete the registrations they make.
 
-import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import {
+  Account,
+  Address,
+  authorizeEntry,
+  BASE_FEE,
+  Keypair,
+  Networks,
+  nativeToScVal,
+  Operation,
+  StrKey,
+  TransactionBuilder,
+  xdr,
+} from '@stellar/stellar-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { checkSep45Footprint } from '../../src/auth/sep45.js';
+import { createContext } from '../../src/config.js';
 import { keypairSigner, StellarKeyRecovery } from '../../src/index.js';
+import { getLatestLedger, simulateTransaction } from '../../src/stellar/rpc.js';
+
+const RPC_URL = 'https://soroban-testnet.stellar.org';
 
 const enabled = process.env.SKR_INTEGRATION === '1';
 
@@ -64,19 +81,110 @@ describe.skipIf(!enabled)('testnet', () => {
     );
   });
 
-  it('accepts a real SEP-45 challenge, and signs it in the form the server reads', async () => {
+  it('checks a real SEP-45 challenge, and sends nothing whose call fails in simulation', async () => {
     // A full SEP-45 login needs a deployed account contract whose __check_auth
-    // accepts the signature. Without one, the server refuses only at that last
-    // step, authorization_failed: the SDK verified the challenge and the
-    // server's signature, and the server read the signed entries back.
+    // accepts the signature. Without one, the SDK checks the real challenge
+    // and the server's signature and signs, then stops at the simulation:
+    // the call would fail, so the entries are never sent.
     const account = StrKey.encodeContract(crypto.getRandomValues(new Uint8Array(32)));
+    const before = events.length;
     await expect(
       skr.auth.loginWithSep45({ account, signer: Keypair.random(), reuse: false }),
     ).rejects.toMatchObject({
-      name: 'ApiError',
-      code: 'bad_request',
-      reason: 'authorization_failed',
+      name: 'StellarKeyRecoveryError',
+      code: 'authorization_failed',
+      message: expect.stringContaining('fails when simulated'),
     });
+    const made = events.slice(before);
+    expect(made).toContain('GET https://testnet-api.stellar-key-recovery.com/v1/auth/sep45 200');
+    expect(made.filter((event) => event.startsWith(`POST ${RPC_URL}`))).toHaveLength(2);
+    expect(made.filter((event) => event.startsWith('POST https://testnet-api'))).toEqual([]);
+  });
+
+  it("accepts the footprint of a real web_auth_verify call, which writes only the entries' nonces", async () => {
+    // The web auth contract authorizes Stellar accounts as it does contract
+    // accounts, so two funded accounts, signing as the client and the server,
+    // show what a real call writes.
+    const { webAuthContractId } = await skr.serverConfig();
+    const ctx = createContext({ network: 'testnet' });
+    const expiration = (await getLatestLedger(ctx, RPC_URL)) + 60;
+    const values: Record<string, string> = {
+      account: owner.publicKey(),
+      home_domain: 'testnet.stellar-key-recovery.com',
+      nonce: Keypair.random().publicKey().slice(1, 17),
+      web_auth_domain: 'testnet-api.stellar-key-recovery.com',
+      web_auth_domain_account: friend.publicKey(),
+    };
+    const args = nativeToScVal(values, {
+      type: Object.fromEntries(Object.keys(values).map((name) => [name, ['symbol', 'string']])),
+    });
+    const entries = await Promise.all(
+      [owner, friend].map((key, i) =>
+        authorizeEntry(
+          new xdr.SorobanAuthorizationEntry({
+            credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+              new xdr.SorobanAddressCredentials({
+                address: Address.fromString(key.publicKey()).toScAddress(),
+                nonce: BigInt(Date.now()) * 10n + BigInt(i),
+                signatureExpirationLedger: expiration,
+                signature: xdr.ScVal.scvVoid(),
+              }),
+            ),
+            rootInvocation: new xdr.SorobanAuthorizedInvocation({
+              function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(
+                new xdr.InvokeContractArgs({
+                  contractAddress: Address.fromString(webAuthContractId as string).toScAddress(),
+                  functionName: 'web_auth_verify',
+                  args: [args],
+                }),
+              ),
+              subInvocations: [],
+            }),
+          }),
+          key,
+          expiration,
+          Networks.TESTNET,
+        ),
+      ),
+    );
+    const transaction = new TransactionBuilder(
+      new Account('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', '0'),
+      { fee: BASE_FEE, networkPassphrase: Networks.TESTNET },
+    )
+      .addOperation(
+        Operation.invokeContractFunction({
+          contract: webAuthContractId as string,
+          function: 'web_auth_verify',
+          args: [args],
+          auth: entries,
+        }),
+      )
+      .setTimeout(0)
+      .build();
+
+    const simulation = await simulateTransaction(ctx, RPC_URL, transaction);
+    expect(simulation.error).toBeUndefined();
+    const transactionData = simulation.transactionData as xdr.SorobanTransactionData;
+    const nonces = [owner.publicKey(), friend.publicKey()];
+    expect(() =>
+      checkSep45Footprint(transactionData, {
+        nonces,
+        webAuthContractId: webAuthContractId as string,
+      }),
+    ).not.toThrow();
+    const written = transactionData.resources.footprint.readWrite.map((key) =>
+      key.type === 'contractData' && key.contractData.key.type === 'scvLedgerKeyNonce'
+        ? Address.fromScAddress(key.contractData.contract).toString()
+        : key.type,
+    );
+    expect(written.sort()).toEqual([...nonces].sort());
+    // And the same call, checked as if only one of them signed, is refused.
+    expect(() =>
+      checkSep45Footprint(transactionData, {
+        nonces: [owner.publicKey()],
+        webAuthContractId: webAuthContractId as string,
+      }),
+    ).toThrow(expect.objectContaining({ code: 'unexpected_effects' }));
   });
 
   it('sets up recovery: registers the account and adds the server key as a signer', async () => {
